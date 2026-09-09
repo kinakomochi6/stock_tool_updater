@@ -5382,7 +5382,7 @@ def normalize_yahoo_yield_percent(raw_value, reference_yield=0):
 def scrape_yahoo_japan_dividend_yield(symbol):
     """Read Yahoo Finance Japan's company-forecast yield for anomaly verification."""
     if not re.fullmatch(r"[0-9A-Z]{4}\.[A-Z]", str(symbol).upper()):
-        return 0
+        return None
     try:
         response = requests.get(
             f"https://finance.yahoo.co.jp/quote/{str(symbol).upper()}",
@@ -5394,14 +5394,21 @@ def scrape_yahoo_japan_dividend_yield(symbol):
         label = soup.find(string=lambda text: text and "配当利回り" in text)
         term = label.find_parent("dt") if label else None
         description = term.find_next_sibling("dd") if term else None
+        if description is None:
+            return None
+        description_text = " ".join(description.stripped_strings)
         match = re.search(
             r"[0-9,]+(?:\.[0-9]+)?",
-            " ".join(description.stripped_strings) if description else "",
+            description_text,
         )
-        value = float(match.group(0).replace(",", "")) if match else 0
-        return value if 0 < value <= 30 else 0
+        if match:
+            value = float(match.group(0).replace(",", ""))
+            return value if 0 <= value <= 30 else None
+        if "---" in description_text:
+            return 0
+        return None
     except Exception:
-        return 0
+        return None
 
 
 def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
@@ -5452,16 +5459,20 @@ def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
         )
         inconsistent = inconsistent or relative_gap > 0.15
 
-    if inconsistent and quote_yield_fetcher:
-        verified_yield = as_finite_number(quote_yield_fetcher()) or 0
-        if 0 < verified_yield <= 30:
+    missing_forward_with_history = forward_yield <= 0 and baseline_yield > 0
+    if (inconsistent or missing_forward_with_history) and quote_yield_fetcher:
+        verified_yield = as_finite_number(quote_yield_fetcher())
+        if verified_yield is not None and 0 <= verified_yield <= 30:
             return verified_yield, "yahoo_japan_company_forecast", "corrected"
 
     if inconsistent and baseline_yield > 0:
         return baseline_yield, "yfinance_trailing_fallback", "corrected"
     if 0 < forward_yield <= 30:
-        return forward_yield, "yfinance_forward", "verified"
+        status = "unverified" if inconsistent else "verified"
+        return forward_yield, "yfinance_forward", status
     if baseline_yield > 0:
+        if baseline_yield > 8:
+            return 0, "not_available", "rejected_stale_trailing"
         return baseline_yield, "yfinance_trailing_fallback", "derived"
     return 0, "not_available", "not_available"
 

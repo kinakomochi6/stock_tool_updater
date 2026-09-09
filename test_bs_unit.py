@@ -2457,6 +2457,60 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(source, "yahoo_japan_company_forecast")
         self.assertEqual(status, "corrected")
 
+    def test_missing_forward_yield_accepts_verified_zero_forecast(self):
+        info = {
+            "trailingAnnualDividendRate": 60,
+            "trailingAnnualDividendYield": 0.18,
+            "payoutRatio": 0,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=335,
+            eps=-56.95,
+            quote_yield_fetcher=lambda: 0,
+        )
+
+        self.assertEqual(value, 0)
+        self.assertEqual(source, "yahoo_japan_company_forecast")
+        self.assertEqual(status, "corrected")
+
+    def test_missing_forward_rejects_extreme_stale_trailing_yield(self):
+        info = {
+            "trailingAnnualDividendRate": 60,
+            "trailingAnnualDividendYield": 0.18,
+            "payoutRatio": 0,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=335,
+            eps=-56.95,
+            quote_yield_fetcher=lambda: None,
+        )
+
+        self.assertEqual(value, 0)
+        self.assertEqual(source, "not_available")
+        self.assertEqual(status, "rejected_stale_trailing")
+
+    def test_missing_forward_keeps_plausible_trailing_when_quote_is_unavailable(self):
+        info = {
+            "trailingAnnualDividendRate": 30,
+            "trailingAnnualDividendYield": 0.03,
+            "payoutRatio": 0,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=1000,
+            eps=80,
+            quote_yield_fetcher=lambda: None,
+        )
+
+        self.assertEqual(value, 3)
+        self.assertEqual(source, "yfinance_trailing_fallback")
+        self.assertEqual(status, "derived")
+
     def test_dividend_yield_falls_back_to_trailing_when_quote_is_unavailable(self):
         info = {
             "dividendRate": 372,
@@ -2470,7 +2524,7 @@ class MappingTests(unittest.TestCase):
             info,
             price=2474,
             eps=300.73,
-            quote_yield_fetcher=lambda: 0,
+            quote_yield_fetcher=lambda: None,
         )
 
         self.assertAlmostEqual(value, 67 / 2474 * 100)
