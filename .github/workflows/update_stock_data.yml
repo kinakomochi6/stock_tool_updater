@@ -91,6 +91,11 @@ on:
         required: false
         type: boolean
         default: true
+      financial_only:
+        description: 'Update only market and financial data without EDINET'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   scrape:
@@ -235,6 +240,9 @@ jobs:
           fi
           if [ "${{ github.event.inputs.bs_only }}" = "true" ]; then
             ARGS+=(--bs-only)
+          fi
+          if [ "${{ github.event.inputs.financial_only }}" = "true" ]; then
+            ARGS+=(--financial-only)
           fi
           printf 'python'
           printf ' %q' "${ARGS[@]}"

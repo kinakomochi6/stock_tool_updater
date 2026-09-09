@@ -81,6 +81,8 @@ from firebase_master_test import (
     serialize_reconciliation_adjustment,
     select_other_or_unclassified,
     select_bs_totals,
+    select_validated_dividend_yield,
+    select_validated_eps,
     should_skip_item_tag,
     taxonomy_statement_scope_skip_reason,
     validate_tag_mapping,
@@ -2380,6 +2382,90 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(data["株価"], 0)
         self.assertEqual(data["ROE_pct"], 0)
         self.assertEqual(data["時価総額_億"], 0)
+
+    def test_dividend_yield_uses_independent_quote_when_forward_data_is_corrupt(self):
+        info = {
+            "dividendRate": 588,
+            "dividendYield": 21.49,
+            "trailingAnnualDividendRate": 48,
+            "trailingAnnualDividendYield": 0.01754,
+            "payoutRatio": 0.3284,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=2741.5,
+            eps=146.13,
+            quote_yield_fetcher=lambda: 2.12,
+        )
+
+        self.assertEqual(value, 2.12)
+        self.assertEqual(source, "yahoo_japan_company_forecast")
+        self.assertEqual(status, "corrected")
+
+    def test_dividend_yield_accepts_consistent_forward_data_without_scraping(self):
+        fetcher = Mock(side_effect=AssertionError("independent quote must not be fetched"))
+        info = {
+            "dividendRate": 100,
+            "dividendYield": 3.37,
+            "trailingAnnualDividendRate": 95,
+            "trailingAnnualDividendYield": 0.032,
+            "payoutRatio": 0.2704,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=2978,
+            eps=351.47,
+            quote_yield_fetcher=fetcher,
+        )
+
+        self.assertAlmostEqual(value, 100 / 2978 * 100)
+        self.assertEqual(source, "yfinance_forward")
+        self.assertEqual(status, "verified")
+        fetcher.assert_not_called()
+
+    def test_dividend_yield_falls_back_to_trailing_when_quote_is_unavailable(self):
+        info = {
+            "dividendRate": 372,
+            "dividendYield": 14.73,
+            "trailingAnnualDividendRate": 67,
+            "trailingAnnualDividendYield": 0.02653,
+            "payoutRatio": 0.2228,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=2474,
+            eps=300.73,
+            quote_yield_fetcher=lambda: 0,
+        )
+
+        self.assertAlmostEqual(value, 67 / 2474 * 100)
+        self.assertEqual(source, "yfinance_trailing_fallback")
+        self.assertEqual(status, "corrected")
+
+    def test_dividend_yield_normalizes_old_and_new_yfinance_units(self):
+        new_unit_value, _, _ = select_validated_dividend_yield(
+            {"dividendYield": 3.2}, price=1000, eps=0
+        )
+        old_unit_value, _, _ = select_validated_dividend_yield(
+            {"dividendYield": 0.032}, price=1000, eps=0
+        )
+
+        self.assertEqual(new_unit_value, 3.2)
+        self.assertEqual(old_unit_value, 3.2)
+
+    def test_eps_is_corrected_when_reported_value_conflicts_with_net_income(self):
+        value, source, status = select_validated_eps({
+            "trailingEps": 288017.88,
+            "netIncomeToCommon": 47_181_000_704,
+            "sharesOutstanding": 139_282_463,
+        })
+
+        self.assertAlmostEqual(value, 338.7433, places=3)
+        self.assertEqual(source, "net_income_per_share")
+        self.assertEqual(status, "corrected")
 
     def test_bank_tags_follow_reported_current_sections_for_hybrid_company(self):
         summary = {key: 0 for key in DISPLAY_ORDER}

@@ -5286,7 +5286,7 @@ def scrape_fallback_data(code):
         return 0
 
     try:
-        suffixes = ['.N', '.S', '.F']
+        suffixes = ['.T', '.N', '.S', '.F']
         soup_yj = None
         for suf in suffixes:
             url_yj = f"https://finance.yahoo.co.jp/quote/{code}{suf}"
@@ -5314,12 +5314,138 @@ def empty_financial_data(price=0, market_cap_oku=0):
     return {
         "株価": price,
         "配当利回り_pct": 0, "EPS": 0, "PBR": 0, "PER": 0, "ROE_pct": 0,
+        "配当利回り_取得元": "not_available", "配当利回り_検証状態": "not_available",
+        "EPS_取得元": "not_available", "EPS_検証状態": "not_available",
         "4年平均PER_赤字除": 0, "時価総額_億": market_cap_oku, "4年赤字率_pct": 0,
         "4年自社株買い利回り_pct": 0, "4年平均自社株買い_億": 0, "4年平均総還元額_億": 0,
         "10年平均時価総額_億": 0, "4年平均還元利回り_pct": 0, "4年自社株買い比率_pct": 0,
         "4年最低営業利益_億": 0, "4年最低経常利益_億": 0, "純資産_億": 0,
         "10年増配率_pct": 0, "10年減配率_pct": 0, "配当性向_pct": 0,
     }
+
+
+def as_finite_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def select_validated_eps(info):
+    """Reject a reported EPS when net income per share strongly contradicts it."""
+    reported = as_finite_number(info.get("trailingEps"))
+    net_income = as_finite_number(info.get("netIncomeToCommon"))
+    shares = as_finite_number(info.get("sharesOutstanding"))
+    calculated = net_income / shares if net_income is not None and shares and shares > 0 else None
+
+    if reported is not None and calculated is not None:
+        relative_gap = abs(reported - calculated) / max(abs(reported), abs(calculated), 1.0)
+        if relative_gap > 0.5 and abs(reported - calculated) > 5:
+            return calculated, "net_income_per_share", "corrected"
+        return reported, "yfinance_trailing_eps", "verified"
+    if reported is not None:
+        return reported, "yfinance_trailing_eps", "unverified"
+    if calculated is not None:
+        return calculated, "net_income_per_share", "derived"
+    return 0, "not_available", "not_available"
+
+
+def normalize_yahoo_yield_percent(raw_value, reference_yield=0):
+    """Handle both historical ratio and current percent units from yfinance."""
+    raw = as_finite_number(raw_value)
+    if raw is None or raw <= 0:
+        return 0
+    candidates = [value for value in (raw, raw * 100) if 0 < value <= 30]
+    if not candidates:
+        return 0
+    if reference_yield and reference_yield > 0:
+        return min(candidates, key=lambda value: abs(value - reference_yield))
+    return raw * 100 if raw <= 0.3 else raw
+
+
+def scrape_yahoo_japan_dividend_yield(symbol):
+    """Read Yahoo Finance Japan's company-forecast yield for anomaly verification."""
+    if not re.fullmatch(r"[0-9A-Z]{4}\.[A-Z]", str(symbol).upper()):
+        return 0
+    try:
+        response = requests.get(
+            f"https://finance.yahoo.co.jp/quote/{str(symbol).upper()}",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        label = soup.find(string=lambda text: text and "配当利回り" in text)
+        term = label.find_parent("dt") if label else None
+        description = term.find_next_sibling("dd") if term else None
+        match = re.search(
+            r"[0-9,]+(?:\.[0-9]+)?",
+            " ".join(description.stripped_strings) if description else "",
+        )
+        value = float(match.group(0).replace(",", "")) if match else 0
+        return value if 0 < value <= 30 else 0
+    except Exception:
+        return 0
+
+
+def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
+    """Select a forecast yield and independently verify materially inconsistent data."""
+    price = as_finite_number(price) or 0
+    if price <= 0:
+        return 0, "not_available", "not_available"
+
+    forward_rate = as_finite_number(info.get("dividendRate")) or 0
+    forward_from_rate = forward_rate / price * 100 if forward_rate > 0 else 0
+    forward_from_yield = normalize_yahoo_yield_percent(
+        info.get("dividendYield"), forward_from_rate
+    )
+    forward_yield = forward_from_rate or forward_from_yield
+
+    trailing_rate = as_finite_number(info.get("trailingAnnualDividendRate")) or 0
+    trailing_from_rate = trailing_rate / price * 100 if trailing_rate > 0 else 0
+    trailing_from_yield = normalize_yahoo_yield_percent(
+        info.get("trailingAnnualDividendYield"), trailing_from_rate
+    )
+
+    payout_ratio = as_finite_number(info.get("payoutRatio")) or 0
+    payout_yield = 0
+    if 0 < payout_ratio <= 5 and eps > 0:
+        payout_yield = payout_ratio * eps / price * 100
+
+    baseline_candidates = [
+        value for value in (trailing_from_rate, trailing_from_yield, payout_yield)
+        if 0 < value <= 30
+    ]
+    baseline_yield = 0
+    if baseline_candidates:
+        ordered = sorted(baseline_candidates)
+        baseline_yield = ordered[len(ordered) // 2]
+
+    inconsistent = forward_yield > 15
+    if forward_yield > 0 and baseline_yield > 0:
+        relative_gap = abs(forward_yield - baseline_yield) / max(forward_yield, baseline_yield)
+        inconsistent = inconsistent or (
+            relative_gap > 0.35 and abs(forward_yield - baseline_yield) > 0.5
+        )
+    if forward_from_rate > 0 and forward_from_yield > 0:
+        relative_gap = abs(forward_from_rate - forward_from_yield) / max(
+            forward_from_rate, forward_from_yield
+        )
+        inconsistent = inconsistent or relative_gap > 0.15
+
+    if inconsistent and quote_yield_fetcher:
+        verified_yield = as_finite_number(quote_yield_fetcher()) or 0
+        if 0 < verified_yield <= 30:
+            return verified_yield, "yahoo_japan_company_forecast", "corrected"
+
+    if inconsistent and baseline_yield > 0:
+        return baseline_yield, "yfinance_trailing_fallback", "corrected"
+    if 0 < forward_yield <= 30:
+        return forward_yield, "yfinance_forward", "verified"
+    if baseline_yield > 0:
+        return baseline_yield, "yfinance_trailing_fallback", "derived"
+    return 0, "not_available", "not_available"
 
 
 def get_financial_data(code):
@@ -5339,6 +5465,10 @@ def get_financial_data(code):
         data["PBR"] = fb.get("pbr", 0)
         data["PER"] = fb.get("per", 0)
         data["ROE_pct"] = fb.get("roe", 0)
+        data["配当利回り_取得元"] = "fallback_scrape"
+        data["配当利回り_検証状態"] = "unverified"
+        data["EPS_取得元"] = "fallback_scrape"
+        data["EPS_検証状態"] = "unverified"
         
         # 純資産(億)の計算: みんかぶの時価総額 / PBR (※PBRが取得できている場合)
         if data["PBR"] > 0 and data["時価総額_億"] > 0:
@@ -5364,16 +5494,33 @@ def get_financial_data(code):
         market_cap_oku = data["株価"] * shares
     data["時価総額_億"] = round(market_cap_oku / 100000000, 1)
     
-    div_rate = info.get('dividendRate', 0)
-    div_yield = (div_rate / data["株価"] * 100) if data["株価"] > 0 else 0
-    if div_yield == 0: div_yield = info.get('dividendYield', 0) * 100
-    if div_yield: data["配当利回り_pct"] = round(div_yield, 2)
+    eps, eps_source, eps_status = select_validated_eps(info)
+    data["EPS"] = round(eps, 2) if eps else 0
+    data["EPS_取得元"] = eps_source
+    data["EPS_検証状態"] = eps_status
 
-    if info.get('trailingEps'): data["EPS"] = round(info.get('trailingEps'), 2)
-    if info.get('priceToBook'): data["PBR"] = round(info.get('priceToBook'), 2)
-    if info.get('trailingPE'): data["PER"] = round(info.get('trailingPE'), 2)
-    payout = info.get('payoutRatio', 0)
-    data["配当性向_pct"] = round(payout * 100, 1) if payout else 0
+    symbol = getattr(ticker, "ticker", f"{code}.T")
+    div_yield, div_source, div_status = select_validated_dividend_yield(
+        info,
+        data["株価"],
+        eps,
+        quote_yield_fetcher=lambda: scrape_yahoo_japan_dividend_yield(symbol),
+    )
+    data["配当利回り_pct"] = round(div_yield, 2) if div_yield else 0
+    data["配当利回り_取得元"] = div_source
+    data["配当利回り_検証状態"] = div_status
+
+    price_to_book = as_finite_number(info.get('priceToBook')) or 0
+    if price_to_book > 0:
+        data["PBR"] = round(price_to_book, 2)
+    if eps > 0 and data["株価"] > 0:
+        data["PER"] = round(data["株価"] / eps, 2)
+    payout = as_finite_number(info.get('payoutRatio')) or 0
+    trailing_dividend = as_finite_number(info.get('trailingAnnualDividendRate')) or 0
+    if eps > 0 and trailing_dividend > 0:
+        data["配当性向_pct"] = round(trailing_dividend / eps * 100, 1)
+    elif payout:
+        data["配当性向_pct"] = round(payout * 100, 1)
     roe = info.get('returnOnEquity', 0)
     if roe: data["ROE_pct"] = round(roe * 100, 2)
     if data["PBR"] > 0: data["純資産_億"] = round(data["時価総額_億"] / data["PBR"], 1)
@@ -5573,9 +5720,16 @@ def main():
         action="store_true",
         help="Skip market, real-estate, and securities data during B/S diagnostics",
     )
+    parser.add_argument(
+        "--financial-only",
+        action="store_true",
+        help="Update only market and financial fields without scanning EDINET",
+    )
     args = parser.parse_args()
 
-    if not EDINET_API_KEY:
+    if args.bs_only and args.financial_only:
+        raise ValueError("--bs-only と --financial-only は同時に指定できません。")
+    if not args.financial_only and not EDINET_API_KEY:
         raise RuntimeError("EDINET_API_KEY が未設定です。環境変数またはGitHub Secretsに設定してください。")
     if args.total_shards < 1:
         raise ValueError("--total-shards は1以上で指定してください。")
@@ -5625,14 +5779,16 @@ def main():
             )
         ] + ["0000"] # 確実に365日スキャンさせるためのダミーコード
     
-    searcher = EdinetSearcher(edinet_code_map)
-    searcher.fetch_list(
-        target_codes_for_scan,
-        days_back=args.days_back,
-        require_real_estate=not args.bs_only,
-    )
+    searcher = None
+    if not args.financial_only:
+        searcher = EdinetSearcher(edinet_code_map)
+        searcher.fetch_list(
+            target_codes_for_scan,
+            days_back=args.days_back,
+            require_real_estate=not args.bs_only,
+        )
     
-    if not requested_codes:
+    if not requested_codes and not args.financial_only:
         # EDINETで見つかった全証券コードを抽出
         edinet_sec_codes = set()
         if not searcher.df_docs.empty:
@@ -5678,6 +5834,33 @@ def main():
         company_name = comp_info.get("name", "名称不明")
         market = comp_info.get("market", "")
         sector = comp_info.get("sector", "")
+
+        if args.financial_only:
+            try:
+                financial_data = get_financial_data(code)
+                financial_data.update({
+                    "★企業名": company_name,
+                    "★市場区分": market,
+                    "★業種": sector,
+                })
+                if args.dry_run:
+                    print(
+                        f" -> [DRY RUN] 配当利回り: {financial_data['配当利回り_pct']}% "
+                        f"({financial_data['配当利回り_取得元']}) / "
+                        f"EPS: {financial_data['EPS']} ({financial_data['EPS_取得元']})"
+                    )
+                else:
+                    financial_data["データ最終更新日"] = firestore.SERVER_TIMESTAMP
+                    collection_ref.document(str(code)).set(financial_data, merge=True)
+                    print(
+                        f" -> [財務更新] 配当利回り: {financial_data['配当利回り_pct']}% "
+                        f"({financial_data['配当利回り_取得元']}) / "
+                        f"EPS: {financial_data['EPS']} ({financial_data['EPS_取得元']})"
+                    )
+            except Exception as e:
+                print(f" -> [エラー] {code} の財務データ更新に失敗しました: {e}")
+            time.sleep(2)
+            continue
         
         # ★ 東証以外の企業など情報の無い銘柄は、みんかぶから企業名等を補完
         if not args.bs_only and ("不明" in company_name or "東証以外" in company_name):

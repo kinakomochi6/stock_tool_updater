@@ -1,5 +1,5 @@
 firebase-admin
-yfinance
+yfinance==1.0
 requests
 beautifulsoup4
 lxml
@@ -9,4 +9,3 @@ openpyxl
 xlrd
 streamlit
 plotly
-
