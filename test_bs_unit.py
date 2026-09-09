@@ -68,6 +68,7 @@ from firebase_master_test import (
     parse_codes_arg,
     parse_taxonomy_relationships,
     remove_bs_values_for_quarantine,
+    retain_current_financial_fields,
     retain_only_bs_update_fields,
     reconcile_bank_presentation,
     reconcile_insurance_presentation,
@@ -2382,6 +2383,17 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(data["株価"], 0)
         self.assertEqual(data["ROE_pct"], 0)
         self.assertEqual(data["時価総額_億"], 0)
+
+    def test_current_financial_update_does_not_zero_historical_metrics(self):
+        current = retain_current_financial_fields({
+            **empty_financial_data(price=1000, market_cap_oku=500),
+            "配当利回り_pct": 3.0,
+        })
+
+        self.assertEqual(current["株価"], 1000)
+        self.assertEqual(current["配当利回り_pct"], 3.0)
+        self.assertNotIn("4年平均PER_赤字除", current)
+        self.assertNotIn("10年増配率_pct", current)
 
     def test_dividend_yield_uses_independent_quote_when_forward_data_is_corrupt(self):
         info = {

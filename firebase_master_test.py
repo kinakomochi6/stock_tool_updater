@@ -5324,6 +5324,18 @@ def empty_financial_data(price=0, market_cap_oku=0):
     }
 
 
+CURRENT_FINANCIAL_DATA_FIELDS = {
+    "株価", "配当利回り_pct", "EPS", "PBR", "PER", "ROE_pct",
+    "時価総額_億", "純資産_億", "配当性向_pct",
+    "配当利回り_取得元", "配当利回り_検証状態",
+    "EPS_取得元", "EPS_検証状態",
+}
+
+
+def retain_current_financial_fields(data):
+    return {key: value for key, value in data.items() if key in CURRENT_FINANCIAL_DATA_FIELDS}
+
+
 def as_finite_number(value):
     try:
         number = float(value)
@@ -5448,7 +5460,7 @@ def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
     return 0, "not_available", "not_available"
 
 
-def get_financial_data(code):
+def get_financial_data(code, include_history=True):
     ticker, price = get_valid_ticker_and_price(code)
     fb = {}
     if not ticker or price == 0:
@@ -5483,7 +5495,7 @@ def get_financial_data(code):
             div_per_share = fb.get("price") * (data["配当利回り_pct"] / 100)
             data["配当性向_pct"] = round((div_per_share / data["EPS"]) * 100, 1)
 
-        return data 
+        return data if include_history else retain_current_financial_fields(data)
     try: info = ticker.info
     except: info = {}
 
@@ -5524,6 +5536,9 @@ def get_financial_data(code):
     roe = info.get('returnOnEquity', 0)
     if roe: data["ROE_pct"] = round(roe * 100, 2)
     if data["PBR"] > 0: data["純資産_億"] = round(data["時価総額_億"] / data["PBR"], 1)
+
+    if not include_history:
+        return retain_current_financial_fields(data)
 
     try:
         hist_10y = ticker.history(period="10y")
@@ -5837,7 +5852,7 @@ def main():
 
         if args.financial_only:
             try:
-                financial_data = get_financial_data(code)
+                financial_data = get_financial_data(code, include_history=False)
                 financial_data.update({
                     "★企業名": company_name,
                     "★市場区分": market,
@@ -5859,7 +5874,7 @@ def main():
                     )
             except Exception as e:
                 print(f" -> [エラー] {code} の財務データ更新に失敗しました: {e}")
-            time.sleep(2)
+            time.sleep(1)
             continue
         
         # ★ 東証以外の企業など情報の無い銘柄は、みんかぶから企業名等を補完
