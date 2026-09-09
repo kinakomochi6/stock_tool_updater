@@ -5846,6 +5846,7 @@ def main():
     else:
         print("※分散処理のため、各Shardごとに並行して処理が行われます。")
 
+    financial_update_failures = []
     for i, code in enumerate(target_codes, 1):
         print(f"\n[{i}/{total_count}] {code} 処理中...")
         comp_info = info_dict.get(code, {})
@@ -5877,6 +5878,7 @@ def main():
                     )
             except Exception as e:
                 print(f" -> [エラー] {code} の財務データ更新に失敗しました: {e}")
+                financial_update_failures.append((code, str(e)))
             time.sleep(1)
             continue
         
@@ -6112,6 +6114,13 @@ def main():
                 raise
             
         time.sleep(1 if args.bs_only else 2)  # EDINET/API制限対策
+
+    if financial_update_failures:
+        failed_codes = ", ".join(code for code, _ in financial_update_failures)
+        raise RuntimeError(
+            f"財務データ更新に失敗した銘柄が {len(financial_update_failures)} 件あります: "
+            f"{failed_codes}"
+        )
 
     print("\nすべての処理が完了しました！")
 
