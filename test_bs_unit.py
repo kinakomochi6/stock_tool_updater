@@ -2479,6 +2479,17 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(source, "net_income_per_share")
         self.assertEqual(status, "corrected")
 
+    def test_eps_keeps_reported_value_when_period_difference_is_not_extreme(self):
+        value, source, status = select_validated_eps({
+            "trailingEps": 456.56,
+            "netIncomeToCommon": 1_058_000_000,
+            "sharesOutstanding": 8_458_838,
+        })
+
+        self.assertEqual(value, 456.56)
+        self.assertEqual(source, "yfinance_trailing_eps")
+        self.assertEqual(status, "verified")
+
     def test_bank_tags_follow_reported_current_sections_for_hybrid_company(self):
         summary = {key: 0 for key in DISPLAY_ORDER}
         values = {

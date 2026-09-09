@@ -5352,8 +5352,11 @@ def select_validated_eps(info):
     calculated = net_income / shares if net_income is not None and shares and shares > 0 else None
 
     if reported is not None and calculated is not None:
-        relative_gap = abs(reported - calculated) / max(abs(reported), abs(calculated), 1.0)
-        if relative_gap > 0.5 and abs(reported - calculated) > 5:
+        same_direction = reported == 0 or calculated == 0 or (reported > 0) == (calculated > 0)
+        magnitude_ratio = max(abs(reported), abs(calculated)) / max(
+            min(abs(reported), abs(calculated)), 1.0
+        )
+        if same_direction and magnitude_ratio > 10 and abs(reported - calculated) > 5:
             return calculated, "net_income_per_share", "corrected"
         return reported, "yfinance_trailing_eps", "verified"
     if reported is not None:
