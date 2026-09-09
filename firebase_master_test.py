@@ -5499,8 +5499,20 @@ def get_financial_data(code, include_history=True):
             data["配当性向_pct"] = round((div_per_share / data["EPS"]) * 100, 1)
 
         return data if include_history else retain_current_financial_fields(data)
-    try: info = ticker.info
-    except: info = {}
+    info = {}
+    symbol = getattr(ticker, "ticker", f"{code}.T")
+    for attempt in range(3):
+        try:
+            info = ticker.info or {}
+        except Exception:
+            info = {}
+        if info:
+            break
+        if attempt < 2:
+            time.sleep(1 + attempt)
+            ticker = yf.Ticker(symbol)
+    if not info:
+        raise RuntimeError(f"Yahoo Financeの銘柄情報が空です: {symbol}")
 
     if data["株価"] == 0: data["株価"] = info.get('currentPrice', 0)
     shares = info.get('sharesOutstanding', 0)
@@ -5514,7 +5526,6 @@ def get_financial_data(code, include_history=True):
     data["EPS_取得元"] = eps_source
     data["EPS_検証状態"] = eps_status
 
-    symbol = getattr(ticker, "ticker", f"{code}.T")
     div_yield, div_source, div_status = select_validated_dividend_yield(
         info,
         data["株価"],
