@@ -2437,6 +2437,26 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(status, "verified")
         fetcher.assert_not_called()
 
+    def test_high_forward_yield_without_baseline_uses_independent_quote(self):
+        info = {
+            "dividendRate": 94.8,
+            "dividendYield": 9.48,
+            "trailingAnnualDividendRate": 0,
+            "trailingAnnualDividendYield": 0,
+            "payoutRatio": 0,
+        }
+
+        value, source, status = select_validated_dividend_yield(
+            info,
+            price=1000,
+            eps=0,
+            quote_yield_fetcher=lambda: 4.74,
+        )
+
+        self.assertEqual(value, 4.74)
+        self.assertEqual(source, "yahoo_japan_company_forecast")
+        self.assertEqual(status, "corrected")
+
     def test_dividend_yield_falls_back_to_trailing_when_quote_is_unavailable(self):
         info = {
             "dividendRate": 372,

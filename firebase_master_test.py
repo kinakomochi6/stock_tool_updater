@@ -5437,7 +5437,10 @@ def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
         ordered = sorted(baseline_candidates)
         baseline_yield = ordered[len(ordered) // 2]
 
-    inconsistent = forward_yield > 15
+    # A split-adjustment error can still look superficially plausible below 15%.
+    # Independently verify unusually high forward yields even when no trailing
+    # or payout baseline is available (common for newly listed companies).
+    inconsistent = forward_yield > 8
     if forward_yield > 0 and baseline_yield > 0:
         relative_gap = abs(forward_yield - baseline_yield) / max(forward_yield, baseline_yield)
         inconsistent = inconsistent or (
