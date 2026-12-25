@@ -5035,7 +5035,7 @@ def analyze_securities_table(tbl_soup, prev_text):
 # 全表解析をスキップして保存済みの値を再利用する。
 # 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
 # ==========================================
-RE_SEC_CACHE_VERSION = "guard-v1"
+RE_SEC_CACHE_VERSION = "guard-v2"
 RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
 RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
 RE_SEC_VALUE_FIELDS = (
@@ -5066,6 +5066,67 @@ def decide_re_sec_cache(existing, found_doc_id):
         return ("parse", None)
     cached = {field: existing[field] for field in RE_SEC_VALUE_FIELDS}
     return ("reuse", cached)
+
+
+def gate_securities_gain(
+    gain_oku, total_assets_oku=None, securities_balance_oku=None, bs_verified=False
+):
+    """有価証券含み益を、その会社自身のB/Sと照合するゲート。
+
+    その他有価証券はB/Sに時価で計上されるため、含み益（時価−取得原価）が
+    有価証券残高を超えることはなく、残高は総資産の一部であるため
+    含み益が総資産を超えることもない。不動産（取得原価計上）には適用しない。
+
+    Returns dict(status, published_gain_oku, reasons):
+    - verified: 残高以内。値をそのまま公開する。
+    - partial: B/S未検証で照合できない。公開はするが状態を記録する
+      （B/S未検証の会社はサイト側でも実質純資産が算出保留になる）。
+    - quarantined: 外部アンカーを超過。公開値は0にし、候補値と理由を残す。
+    """
+    reasons = []
+    try:
+        gain = float(gain_oku or 0)
+    except (TypeError, ValueError):
+        gain = 0.0
+    if gain <= 0:
+        return {"status": "verified", "published_gain_oku": gain, "reasons": reasons}
+    if not bs_verified or not total_assets_oku or total_assets_oku <= 0:
+        reasons.append("B/S未検証のため照合保留")
+        return {"status": "partial", "published_gain_oku": gain, "reasons": reasons}
+    if securities_balance_oku is not None and gain <= securities_balance_oku:
+        return {"status": "verified", "published_gain_oku": gain, "reasons": reasons}
+    if gain <= total_assets_oku:
+        if securities_balance_oku is None:
+            reasons.append("有価証券残高を特定できないため照合保留（総資産以下）")
+        else:
+            reasons.append(
+                "有価証券残高（約{:,.0f}億円）を超過".format(securities_balance_oku)
+            )
+        return {"status": "quarantined", "published_gain_oku": 0.0, "reasons": reasons}
+    reasons.append("総資産（約{:,.0f}億円）を超過".format(total_assets_oku))
+    return {"status": "quarantined", "published_gain_oku": 0.0, "reasons": reasons}
+
+
+def securities_balance_from_summary(summary):
+    """B/S分析マップ（円）から有価証券残高の合計（億円）を返す。
+
+    「有価証券」を名前に含む分類（投資有価証券・銀行業有価証券・
+    保険有価証券・流動有価証券など）を合算する。マップが無い場合は None。
+    """
+    if not summary:
+        return None
+    total_yen = 0.0
+    found = False
+    for key, value in summary.items():
+        if "有価証券" in str(key):
+            try:
+                total_yen += float(value or 0)
+                found = True
+            except (TypeError, ValueError):
+                continue
+    if not found:
+        return 0.0
+    return total_yen / 100000000
 
 
 def fetch_existing_company(readable_ref, code):
@@ -6048,6 +6109,7 @@ def main():
 
         try:
             bs_validation_conclusive = True
+            bs_summary_map = None
             bs_quality = {
                 "status": "quarantined",
                 "publish_bs_values": False,
@@ -6108,7 +6170,8 @@ def main():
                     else:
                         summary, totals = ret
                         combined_data["B/S_取得書類"] = bs_desc
-                        
+
+                    bs_summary_map = summary
                     for k in DISPLAY_ORDER:
                         combined_data[k] = round(summary[k] / 100000000, 3)
                     combined_data["★資産合計"] = round(totals['Assets'] / 100000000, 3)
@@ -6205,6 +6268,36 @@ def main():
                     combined_data["不動産_取得書類"] = "有価証券報告書等より取得"
                 elif re_sec_data["不動産_検証状態"] in {"partial", "quarantined"}:
                     combined_data["不動産_取得書類"] = "候補あり（自動採用保留）"
+
+            # 有価証券含み益のB/S照合ゲート（不動産には適用しない）
+            if not args.bs_only:
+                sec_gate = gate_securities_gain(
+                    combined_data.get("有価証券_含み益_億", 0),
+                    total_assets_oku=(
+                        combined_data.get("★資産合計")
+                        if bs_quality.get("publish_bs_values")
+                        else None
+                    ),
+                    securities_balance_oku=(
+                        securities_balance_from_summary(bs_summary_map)
+                        if bs_quality.get("publish_bs_values")
+                        else None
+                    ),
+                    bs_verified=bs_quality.get("status") == "verified",
+                )
+                combined_data["有価証券_含み益_候補_億"] = combined_data.get(
+                    "有価証券_含み益_億", 0
+                )
+                combined_data["有価証券_検証状態"] = sec_gate["status"]
+                combined_data["有価証券_検証理由"] = sec_gate["reasons"]
+                combined_data["有価証券_含み益_億"] = sec_gate["published_gain_oku"]
+                if sec_gate["status"] == "quarantined":
+                    print(
+                        " -> [有価証券隔離] 含み益候補 {:,.2f}億円 を公開しません: {}".format(
+                            combined_data["有価証券_含み益_候補_億"],
+                            " / ".join(sec_gate["reasons"]),
+                        )
+                    )
 
             # Firebaseへ保存
             if bs_validation_conclusive:
