@@ -4805,12 +4805,18 @@ def get_valid_number(text):
 
     return None
 
-def detect_unit(text):
+def find_unit(text):
+    """テキストから単位を検出する。見つからなければ None（推定しない）。"""
     text = normalize_str(text)
     if "単位:百万円" in text or "単位：百万円" in text or "(百万円)" in text or "（百万円）" in text: return 1000000
     if "単位:千円" in text or "単位：千円" in text or "(千円)" in text or "（千円）" in text: return 1000
     if "単位:円" in text or "単位：円" in text: return 1
-    return 1000000 
+    return None
+
+
+def detect_unit(text):
+    unit = find_unit(text)
+    return unit if unit is not None else 1000000
 
 def resolve_sum_or_max(values):
     if not values: return 0
@@ -4944,9 +4950,23 @@ def parse_securities_number(text):
     return None
 
 # ★【追加】有価証券の「取得原価を超えるもの」の差額を取得する関数
-def analyze_securities_table(tbl_soup, prev_text):
-    unit = detect_unit(tbl_soup.get_text())
-    if unit == 1000000: unit = detect_unit(prev_text)
+def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
+    unit = find_unit(tbl_soup.get_text())
+    unit_explicit = unit is not None
+    if unit is None:
+        unit = find_unit(prev_text)
+        unit_explicit = unit is not None
+    if unit is None:
+        unit = 1000000
+    if diagnostics is not None:
+        diagnostics.update({
+            "unit_multiplier": unit,
+            "unit_explicit": unit_explicit,
+            "is_valid_table": False,
+            "diff_col_idx": -1,
+            "found_values": [],
+            "gain_oku": 0.0,
+        })
 
     try:
         dfs = pd.read_html(io.StringIO(str(tbl_soup)), header=None)
@@ -4996,6 +5016,9 @@ def analyze_securities_table(tbl_soup, prev_text):
                         break
                 if diff_col_idx != -1: break
     
+    if diagnostics is not None:
+        diagnostics["is_valid_table"] = is_valid_table
+        diagnostics["diff_col_idx"] = diff_col_idx
     if diff_col_idx == -1: return 0
     if not is_valid_table and diff_col_idx <= 1: return 0
 
@@ -5024,6 +5047,9 @@ def analyze_securities_table(tbl_soup, prev_text):
     
     # 合計値が混ざっているのを防ぐため、resolve_sum_or_max で調整
     gain_yen = resolve_sum_or_max(found_values) * unit
+    if diagnostics is not None:
+        diagnostics["found_values"] = found_values
+        diagnostics["gain_oku"] = round(gain_yen / 100000000, 3)
     if gain_yen > MAX_SECURITIES_GAIN_YEN:
         return 0
     return gain_yen
@@ -5155,7 +5181,7 @@ def fetch_existing_company(readable_ref, code):
 
 
 # ★ 不動産と有価証券を両方取得するように拡張
-def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None):
+def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
@@ -5324,10 +5350,25 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                 is_sec_target = True
                             
                         if is_sec_target:
-                            sec_profit = analyze_securities_table(tbl, prev_text)
+                            table_sec_diag = {} if sec_diagnostics is not None else None
+                            sec_profit = analyze_securities_table(
+                                tbl, prev_text, table_sec_diag
+                            )
                             # 後続テーブルの異常値で正常値を潰さないよう最大値を保持
-                            if sec_profit > final_res["Sec_Profit"]:
+                            selected = sec_profit > final_res["Sec_Profit"]
+                            if selected:
                                 final_res["Sec_Profit"] = sec_profit
+                            if sec_diagnostics is not None:
+                                table_sec_diag.update({
+                                    "file": h_file,
+                                    "table_index": table_index,
+                                    "prev_text": prev_text[-500:],
+                                    "table_text": tbl_text[:1500],
+                                    "selected": selected,
+                                })
+                                sec_diagnostics.setdefault("tables", []).append(
+                                    table_sec_diag
+                                )
     except Exception as exc:
         if real_estate_diagnostics is not None:
             real_estate_diagnostics["errors"].append(
@@ -5382,6 +5423,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
         real_estate_diagnostics["legacy_market_value_oku"] = legacy_m_oku
         real_estate_diagnostics["final_book_value_oku"] = b_oku
         real_estate_diagnostics["final_market_value_oku"] = m_oku
+    if sec_diagnostics is not None:
+        sec_diagnostics["doc_id"] = doc_id
+        sec_diagnostics["final_sec_profit_oku"] = sec_oku
     return {
         "不動産_簿価_億": b_oku,
         "不動産_時価_億": m_oku,
@@ -5870,6 +5914,14 @@ def write_bs_diagnostics(debug_dir, code, diagnostics):
         json.dump(diagnostics, f, ensure_ascii=False, indent=2)
     return debug_path
 
+
+def write_sec_diagnostics(debug_dir, code, diagnostics):
+    os.makedirs(debug_dir, exist_ok=True)
+    debug_path = os.path.join(debug_dir, f"debug_sec_{code}.json")
+    with open(debug_path, "w", encoding="utf-8") as f:
+        json.dump(diagnostics, f, ensure_ascii=False, indent=2)
+    return debug_path
+
 def get_all_listed_codes():
     url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
     print("JPXから上場銘柄リストを取得中...")
@@ -5928,6 +5980,11 @@ def main():
         "--no-re-cache",
         action="store_true",
         help="Ignore the stored document-ID cache and always re-extract real-estate/securities data",
+    )
+    parser.add_argument(
+        "--debug-sec",
+        action="store_true",
+        help="Write securities extraction diagnostics JSON for each processed code",
     )
     parser.add_argument(
         "--bs-only",
@@ -6269,7 +6326,39 @@ def main():
                             "抽出をスキップしました。"
                         )
                 if re_sec_data is None:
-                    re_sec_data = analyze_real_estate_and_securities_html(re_doc_id)
+                    sec_diag = {} if (args.debug_sec or args.debug_bs) else None
+                    re_sec_data = analyze_real_estate_and_securities_html(
+                        re_doc_id, sec_diagnostics=sec_diag
+                    )
+                    if sec_diag is not None:
+                        debug_path = write_sec_diagnostics(
+                            args.debug_dir, code, sec_diag
+                        )
+                        print(f" -> [有価証券診断] {debug_path} に抽出診断を出力しました。")
+                        # ワークフローの成果物に含まれない環境でもログから回収できるよう、
+                        # 表テキストを絞った診断JSONをログにも出す。
+                        compact = {
+                            "doc_id": sec_diag.get("doc_id"),
+                            "final_sec_profit_oku": sec_diag.get(
+                                "final_sec_profit_oku"
+                            ),
+                            "tables": [
+                                {
+                                    **{
+                                        k: v
+                                        for k, v in t.items()
+                                        if k != "table_text"
+                                    },
+                                    "table_text": t.get("table_text", "")[:600],
+                                }
+                                for t in sec_diag.get("tables", [])
+                            ],
+                        }
+                        print(
+                            "[SEC-DIAG-BEGIN] "
+                            + json.dumps(compact, ensure_ascii=False)
+                            + " [SEC-DIAG-END]"
+                        )
                 combined_data.update(re_sec_data)
                 combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
                 combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
