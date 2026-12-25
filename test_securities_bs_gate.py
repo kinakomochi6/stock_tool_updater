@@ -64,11 +64,17 @@ class GateSecuritiesGainTests(unittest.TestCase):
         result = m.gate_securities_gain(100, None, 500, True)
         self.assertEqual(result["status"], "partial")
 
-    def test_missing_balance_falls_back_to_total_assets(self):
-        result = m.gate_securities_gain(100, 1000, None, True)
+    def test_missing_balance_publishes_as_partial_below_total_assets(self):
+        # 残高を特定できない会社（三菱UFJ型）では総資産以下なら照合保留で公開
+        result = m.gate_securities_gain(73639, 252943, None, True)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["published_gain_oku"], 73639)
+
+    def test_missing_balance_above_total_assets_is_quarantined(self):
+        result = m.gate_securities_gain(2_000_000, 252943, None, True)
         self.assertEqual(result["status"], "quarantined")
-        result_ok = m.gate_securities_gain(100, 1000, None, True)
-        self.assertEqual(result_ok["published_gain_oku"], 0.0)
+        self.assertEqual(result["published_gain_oku"], 0.0)
+        self.assertIn("総資産", result["reasons"][0])
 
 
 class SecuritiesBalanceFromSummaryTests(unittest.TestCase):
@@ -84,8 +90,13 @@ class SecuritiesBalanceFromSummaryTests(unittest.TestCase):
     def test_none_summary_returns_none(self):
         self.assertIsNone(m.securities_balance_from_summary(None))
 
-    def test_no_securities_categories_returns_zero(self):
-        self.assertEqual(m.securities_balance_from_summary({"現金預金": 100}), 0.0)
+    def test_no_securities_categories_returns_none(self):
+        # 特定できない残高を0とみなすと正当な値を誤って隔離するため None
+        self.assertIsNone(m.securities_balance_from_summary({"現金預金": 100}))
+
+    def test_all_zero_securities_returns_none(self):
+        summary = {"投資_投資有価証券": 0, "現金預金": 100}
+        self.assertIsNone(m.securities_balance_from_summary(summary))
 
 
 if __name__ == "__main__":
