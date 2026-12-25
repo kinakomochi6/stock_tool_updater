@@ -5276,11 +5276,18 @@ def sec_skip_decision(prev_text, tbl_text):
 
     前期・当期が横並びの表（前期列と当期列が同じ表にある様式）は、
     直前テキストの前期マーカーだけで表ごと除外すると当期分まで
-    失うため、表自体に当期の列グループ見出しがある場合は除外しない
-    （当期列だけの抽出は analyze_securities_table の期間制限が行う）。
+    失うため、表自体に前期・当期の両方の列グループ見出しがある
+    場合は除外しない（当期列だけの抽出は analyze_securities_table
+    の期間制限が行う）。
+    なお、期間ごとに表が分かれている様式では、前期分の表にも表内
+    見出しとして「当連結会計年度（前期の日付）」と書かれるため、
+    当期マーカーの有無だけでは横並びと判別できない。両方の
+    マーカーが同じ表にあることを条件にする。
     """
     if "前連結" in prev_text or "前事業" in prev_text or "前期" in prev_text:
-        if "当連結会計年度" in tbl_text or "当事業年度" in tbl_text:
+        has_cur = "当連結会計年度" in tbl_text or "当事業年度" in tbl_text
+        has_prior = "前連結会計年度" in tbl_text or "前事業年度" in tbl_text
+        if has_cur and has_prior:
             return None
         return "prior_period_context"
     if "株主資本" in prev_text or "自己株式" in prev_text:

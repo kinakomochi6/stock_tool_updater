@@ -92,6 +92,21 @@ class TestHorizontalLayout(unittest.TestCase):
             "prior_period_context",
         )
 
+    def test_skip_decision_stacked_prior_with_current_caption(self):
+        # 期間ごとに表が分かれている様式では、前期分の表にも表内
+        # 見出しとして「当連結会計年度（前期の日付）」と書かれる。
+        # 当期マーカーだけでは横並びと判別できないことの回帰テスト
+        # （実測: 三菱倉庫で前期分1,011.64億円を誤採用した）。
+        tbl_text = (
+            "区分当連結会計年度(2025年3月31日)"
+            "連結貸借対照表計上額(百万円)取得原価(百万円)差額(百万円)"
+            "株式115,59914,435101,164小計115,59914,435101,164"
+        )
+        self.assertEqual(
+            m.sec_skip_decision("前連結会計年度", tbl_text),
+            "prior_period_context",
+        )
+
     def test_skip_decision_equity_and_clean(self):
         self.assertEqual(
             m.sec_skip_decision("株主資本等変動計算書", "株式"), "equity_context"
