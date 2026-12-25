@@ -5401,37 +5401,49 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
                 "closing": as_int(cl), "multiplier": multiplier,
             })
             return results
-    # 様式A: 項目が行ラベル。期間は列で、見出し行（最初のラベル行
-    # より前）の当期列だけを使う。1つの表に複数カテゴリのブロック
-    # がある場合（賃貸等不動産＋使用部分を含む不動産など）は、
-    # 抽出側が合算する前提に合わせて合計のロールフォワードを作る。
+    # 様式A: 項目が行ラベル（ラベル列は1列とは限らない。カテゴリ列と
+    # 項目列の2列構成がある）。期間は列で、見出し行の期間の並びと
+    # 値列の並びを順序で対応させて当期列を特定する。1つの表に複数
+    # カテゴリのブロックがある場合は合算したロールフォワードを作る。
     label_rows = []
     for idx, cells in enumerate(rows):
-        label = cells[0]
-        key = None
-        if "期首残高" in label:
-            key = "opening"
-        elif "期末残高" in label:
-            key = "closing"
-        elif "増減" in label:
-            key = "change"
-        if key is not None:
-            label_rows.append((idx, key, cells))
+        found = []
+        for j, cell in enumerate(cells):
+            if "期首残高" in cell:
+                found.append(("opening", j))
+            elif "期末残高" in cell:
+                found.append(("closing", j))
+            elif "増減" in cell:
+                found.append(("change", j))
+        if len(found) == 1:
+            key, label_col = found[0]
+            label_rows.append((idx, key, label_col, cells))
     if label_rows:
-        target_col = None
-        for cells in rows[:label_rows[0][0]]:
+        first_idx, _k, label_col, first_cells = label_rows[0]
+        value_cols = [
+            j for j in range(label_col + 1, len(first_cells))
+            if parse_securities_number(first_cells[j]) is not None
+        ]
+        periods = []
+        for cells in rows[:first_idx]:
             for j, cell in enumerate(cells):
                 if "当連結会計年度" in cell or "当事業年度" in cell:
-                    target_col = j
+                    periods.append((j, "current"))
+                elif "前連結会計年度" in cell or "前事業年度" in cell:
+                    periods.append((j, "prior"))
+        periods.sort()
+        target_col = None
+        if periods and len(periods) == len(value_cols):
+            for rank, (_j, role) in enumerate(periods):
+                if role == "current":
+                    target_col = value_cols[rank]
                     break
-            if target_col is not None:
-                break
-        if target_col is None and all(len(c) == 2 for _, _, c in label_rows):
-            target_col = 1
+        elif not periods and len(value_cols) == 1:
+            target_col = value_cols[0]
         if target_col is not None:
             blocks = []
             block = {}
-            for _idx, key, cells in label_rows:
+            for _idx, key, _lc, cells in label_rows:
                 if key == "opening" and block:
                     blocks.append(block)
                     block = {}
