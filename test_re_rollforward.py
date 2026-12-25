@@ -72,6 +72,25 @@ class TestCaptureRollforward(unittest.TestCase):
         self.assertEqual(rf["change"], 964)
         self.assertEqual(rf["closing"], 116268)
 
+    def test_captures_period_columns_layout(self):
+        # 項目が行ラベル・期間が列（前期/当期の横並び）の様式では
+        # 当期列だけを取ること
+        html = """
+        <table>
+          <tr><th>（百万円）</th><th>前連結会計年度</th><th>当連結会計年度</th></tr>
+          <tr><td>期首残高</td><td>48,000</td><td>50,000</td></tr>
+          <tr><td>期中増減額</td><td>2,000</td><td>△1,500</td></tr>
+          <tr><td>期末残高</td><td>50,000</td><td>48,500</td></tr>
+        </table>
+        """
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        rfs = m.capture_re_rollforwards(tbl, text, "賃貸等不動産関係")
+        self.assertEqual(len(rfs), 1)
+        self.assertEqual(rfs[0]["opening"], 50000)
+        self.assertEqual(rfs[0]["change"], -1500)
+        self.assertEqual(rfs[0]["closing"], 48500)
+
     def test_unit_required(self):
         html = ROLLFORWARD_HTML.replace("（百万円）", "")
         tbl = soup_of(html)

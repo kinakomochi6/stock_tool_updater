@@ -5386,11 +5386,11 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
                 "closing": as_int(cl), "multiplier": multiplier,
             })
             return results
-    # 様式A: 項目が行ラベルで値列が1つだけの表
-    values = {}
+    # 様式A: 項目が行ラベル。値列が複数ある場合は、見出し行の
+    # 当期列だけを使う（前期列との取り違えを防ぐ）。当期列が
+    # 特定できない複数列の表は対象外（推測で列を選ばない）。
+    label_rows = {}
     for cells in rows:
-        if len(cells) != 2:
-            continue
         label = cells[0]
         key = None
         if "期首残高" in label:
@@ -5399,13 +5399,28 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
             key = "closing"
         elif "増減" in label:
             key = "change"
-        if key is None or key in values:
+        if key is None or key in label_rows:
             continue
-        v = parse_securities_number(cells[1])
-        if v is not None:
-            values[key] = as_int(v)
-    if all(k in values for k in ("opening", "change", "closing")):
-        results.append({**values, "multiplier": multiplier})
+        label_rows[key] = cells
+    if len(label_rows) == 3:
+        target_col = None
+        for j, cell in enumerate(rows[0]):
+            if "当連結会計年度" in cell or "当事業年度" in cell:
+                target_col = j
+                break
+        if target_col is None and {len(c) for c in label_rows.values()} == {2}:
+            target_col = 1
+        if target_col is not None:
+            values = {}
+            for key, cells in label_rows.items():
+                if len(cells) <= target_col:
+                    break
+                v = parse_securities_number(cells[target_col])
+                if v is None:
+                    break
+                values[key] = as_int(v)
+            if len(values) == 3:
+                results.append({**values, "multiplier": multiplier})
     return results
 
 
