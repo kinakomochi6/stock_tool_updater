@@ -153,6 +153,28 @@ class TestCaptureRollforward(unittest.TestCase):
         self.assertEqual(rf["change"], 225219 - 4215)
         self.assertEqual(rf["closing"], 4484015 + 524904)
 
+    def test_captures_shifted_value_columns(self):
+        # 鹿島・住友不動産・東京建物の実格子: 行ごとに値列の位置が
+        # ずれ、カテゴリと項目が同じ行に詰まっている様式
+        html = """
+        <table>
+          <tr><th></th><th></th><th>(単位:百万円)</th></tr>
+          <tr><th></th><th>前連結会計年度(自2024年4月1日至2025年3月31日)</th>
+            <th>当連結会計年度(自2025年4月1日至2026年3月31日)</th></tr>
+          <tr><td>賃貸等不動産</td><td>連結貸借対照表計上額</td><td>期首残高</td><td>4,099,184</td><td>4,152,188</td></tr>
+          <tr><td>期中増減額</td><td>53,004</td><td>32,921</td></tr>
+          <tr><td>期末残高</td><td>4,152,188</td><td>4,185,109</td></tr>
+          <tr><td>期末時価</td><td>7,953,589</td><td>8,223,265</td></tr>
+        </table>
+        """
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        rfs = m.capture_re_rollforwards(tbl, text, "賃貸等不動産関係")
+        self.assertEqual(len(rfs), 1)
+        self.assertEqual(rfs[0]["opening"], 4152188)
+        self.assertEqual(rfs[0]["change"], 32921)
+        self.assertEqual(rfs[0]["closing"], 4185109)
+
     def test_unit_required(self):
         html = ROLLFORWARD_HTML.replace("（百万円）", "")
         tbl = soup_of(html)

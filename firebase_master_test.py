@@ -5419,56 +5419,59 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
             key, label_col = found[0]
             label_rows.append((idx, key, label_col, cells))
     if label_rows:
-        first_idx, _k, label_col, first_cells = label_rows[0]
-        value_cols = [
-            j for j in range(label_col + 1, len(first_cells))
-            if parse_securities_number(first_cells[j]) is not None
-        ]
+        # 見出し行から期間の並びを求め、当期の順位を決める。
+        # 値列の位置は行ごとにずれることがあるため、列番号ではなく
+        # 「その行の数値セルのうち当期の順位のもの」を採用する。
         periods = []
-        for cells in rows[:first_idx]:
+        for cells in rows[:label_rows[0][0]]:
             for j, cell in enumerate(cells):
                 if "当連結会計年度" in cell or "当事業年度" in cell:
                     periods.append((j, "current"))
                 elif "前連結会計年度" in cell or "前事業年度" in cell:
                     periods.append((j, "prior"))
         periods.sort()
-        target_col = None
-        if periods and len(periods) == len(value_cols):
-            for rank, (_j, role) in enumerate(periods):
-                if role == "current":
-                    target_col = value_cols[rank]
-                    break
-        elif not periods and len(value_cols) == 1:
-            target_col = value_cols[0]
-        if target_col is not None:
-            blocks = []
-            block = {}
-            for _idx, key, _lc, cells in label_rows:
-                if key == "opening" and block:
-                    blocks.append(block)
-                    block = {}
-                if key in block or len(cells) <= target_col:
-                    continue
-                v = parse_securities_number(cells[target_col])
-                if v is not None:
-                    block[key] = as_int(v)
-                if len(block) == 3:
-                    blocks.append(block)
-                    block = {}
-            if block:
+        current_rank = None
+        for rank, (_j, role) in enumerate(periods):
+            if role == "current":
+                current_rank = rank
+                break
+        blocks = []
+        block = {}
+        for _idx, key, label_col, cells in label_rows:
+            if key == "opening" and block:
                 blocks.append(block)
-            complete = [
-                b for b in blocks
-                if all(k in b for k in ("opening", "change", "closing"))
-            ]
-            if complete:
-                total = {
-                    k: sum(b[k] for b in complete)
-                    for k in ("opening", "change", "closing")
-                }
-                total["multiplier"] = multiplier
-                total["blocks"] = len(complete)
-                results.append(total)
+                block = {}
+            if key in block:
+                continue
+            numeric = []
+            for j in range(label_col + 1, len(cells)):
+                v = parse_securities_number(cells[j])
+                if v is not None:
+                    numeric.append(v)
+            v = None
+            if current_rank is not None and len(numeric) == len(periods):
+                v = numeric[current_rank]
+            elif current_rank is None and len(numeric) == 1:
+                v = numeric[0]
+            if v is not None:
+                block[key] = as_int(v)
+            if len(block) == 3:
+                blocks.append(block)
+                block = {}
+        if block:
+            blocks.append(block)
+        complete = [
+            b for b in blocks
+            if all(k in b for k in ("opening", "change", "closing"))
+        ]
+        if complete:
+            total = {
+                k: sum(b[k] for b in complete)
+                for k in ("opening", "change", "closing")
+            }
+            total["multiplier"] = multiplier
+            total["blocks"] = len(complete)
+            results.append(total)
     return results
 
 
@@ -5876,6 +5879,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
             )
         )
         if rf_debug is not None:
+            rf_debug.sort(
+                key=lambda e: 0 if e["reason"].startswith("labels_found") else 1
+            )
             real_estate_diagnostics["rollforward_debug"] = rf_debug[:10]
             capture_re_rollforwards._debug_sink = None
     if sec_diagnostics is not None:
