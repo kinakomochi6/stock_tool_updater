@@ -38,30 +38,53 @@ def soup_of(html):
     return BeautifulSoup(html, "lxml").find("table")
 
 
+COLUMN_LAYOUT_HTML = """
+<table>
+  <tr><th></th><th colspan="3">連結貸借対照表計上額</th>
+    <th>連結決算日における時価</th></tr>
+  <tr><th></th><th>期首残高</th><th>増減額</th><th>期末残高</th><th>時価</th></tr>
+  <tr><th>賃貸等不動産</th><td>115,304</td><td>964</td><td>116,268</td><td>234,116</td></tr>
+</table>
+"""
+
+
 class TestCaptureRollforward(unittest.TestCase):
-    def test_captures_three_values(self):
+    def test_captures_row_label_layout(self):
         tbl = soup_of(ROLLFORWARD_HTML)
         text = m.normalize_str(tbl.get_text())
-        rf = m.capture_re_rollforward(tbl, text, "賃貸等不動産関係")
-        self.assertIsNotNone(rf)
+        rfs = m.capture_re_rollforwards(tbl, text, "賃貸等不動産関係")
+        self.assertEqual(len(rfs), 1)
+        rf = rfs[0]
         self.assertEqual(rf["opening"], 50000)
         self.assertEqual(rf["change"], -1500)
         self.assertEqual(rf["closing"], 48500)
         self.assertEqual(rf["multiplier"], 1000000)
 
+    def test_captures_column_header_layout(self):
+        tbl = soup_of(COLUMN_LAYOUT_HTML)
+        text = m.normalize_str(tbl.get_text())
+        rfs = m.capture_re_rollforwards(
+            tbl, text, "当連結会計年度（単位：百万円）賃貸等不動産"
+        )
+        self.assertEqual(len(rfs), 1)
+        rf = rfs[0]
+        self.assertEqual(rf["opening"], 115304)
+        self.assertEqual(rf["change"], 964)
+        self.assertEqual(rf["closing"], 116268)
+
     def test_unit_required(self):
         html = ROLLFORWARD_HTML.replace("（百万円）", "")
         tbl = soup_of(html)
         text = m.normalize_str(tbl.get_text())
-        self.assertIsNone(m.capture_re_rollforward(tbl, text, "賃貸等不動産"))
+        self.assertEqual(m.capture_re_rollforwards(tbl, text, "賃貸等不動産"), [])
 
-    def test_missing_change_returns_none(self):
+    def test_missing_change_returns_empty(self):
         html = ROLLFORWARD_HTML.replace(
             "<tr><td>期中増減額</td><td>△1,500</td></tr>", ""
         )
         tbl = soup_of(html)
         text = m.normalize_str(tbl.get_text())
-        self.assertIsNone(m.capture_re_rollforward(tbl, text, "賃貸等不動産"))
+        self.assertEqual(m.capture_re_rollforwards(tbl, text, "賃貸等不動産"), [])
 
 
 class TestEvaluateRollforward(unittest.TestCase):

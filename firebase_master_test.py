@@ -5320,24 +5320,76 @@ def sec_skip_decision(prev_text, tbl_text):
     return None
 
 
-def capture_re_rollforward(tbl, tbl_text, prev_text):
+def capture_re_rollforwards(tbl, tbl_text, prev_text):
     """賃貸等不動産のロールフォワード表（期首・増減・期末）を取り出す。
 
-    単位が明記されていない表と、3項目が揃わない表は対象外（None）。
-    戻り値は表示単位の数値と倍率。
+    単位が明記されていない表と、3項目が揃わない表は対象外。
+    様式A（項目が行ラベル・値列が1つ）と様式B（項目が列見出し）に
+    対応し、取り出せた表のリストを返す。
     """
     if "期首残高" not in tbl_text or "期末残高" not in tbl_text:
-        return None
+        return []
     if "増減" not in tbl_text:
-        return None
+        return []
     multiplier = find_unit(tbl_text) or find_unit(prev_text)
     if multiplier is None:
-        return None
-    values = {}
+        return []
+    rows = []
     for tr in tbl.find_all("tr"):
         cells = [normalize_str(c.get_text())
                  for c in tr.find_all(["td", "th"])]
-        if not cells:
+        if cells:
+            rows.append(cells)
+
+    def as_int(v):
+        return int(v) if v is not None and float(v).is_integer() else v
+
+    results = []
+    # 様式B: 項目が列見出し（標準的な賃貸等不動産の注記様式）
+    header_idx = None
+    cols = {}
+    for i, cells in enumerate(rows[:4]):
+        cols = {}
+        for j, cell in enumerate(cells):
+            if "期首残高" in cell:
+                cols["opening"] = j
+            elif "期末残高" in cell:
+                cols["closing"] = j
+            elif "増減" in cell:
+                cols["change"] = j
+        if len(cols) == 3:
+            header_idx = i
+            break
+    if header_idx is not None:
+        data = []
+        for cells in rows[header_idx + 1:]:
+            if len(cells) <= max(cols.values()):
+                continue
+            o = parse_securities_number(cells[cols["opening"]])
+            c = parse_securities_number(cells[cols["change"]])
+            cl = parse_securities_number(cells[cols["closing"]])
+            if o is None or c is None or cl is None:
+                continue
+            label = "".join(cells[:cols["opening"]])
+            data.append((label, o, c, cl))
+        chosen = None
+        for item in data:
+            if "賃貸等不動産" in item[0] or "合計" in item[0]:
+                chosen = item
+                break
+        if chosen is None and len(data) == 1:
+            chosen = data[0]
+        if chosen is not None:
+            _label, o, c, cl = chosen
+            results.append({
+                "opening": as_int(o), "change": as_int(c),
+                "closing": as_int(cl), "multiplier": multiplier,
+            })
+            return results
+    # 様式A: 項目が行ラベルで値列が1つだけの表
+    values = {}
+    for cells in rows:
+        if len(cells) != 2:
             continue
         label = cells[0]
         key = None
@@ -5349,14 +5401,12 @@ def capture_re_rollforward(tbl, tbl_text, prev_text):
             key = "change"
         if key is None or key in values:
             continue
-        for cell in cells[1:]:
-            v = parse_securities_number(cell)
-            if v is not None:
-                values[key] = int(v) if float(v).is_integer() else v
-                break
-    if not all(k in values for k in ("opening", "change", "closing")):
-        return None
-    return {**values, "multiplier": multiplier}
+        v = parse_securities_number(cells[1])
+        if v is not None:
+            values[key] = as_int(v)
+    if all(k in values for k in ("opening", "change", "closing")):
+        results.append({**values, "multiplier": multiplier})
+    return results
 
 
 def evaluate_re_rollforward(rollforwards, doc_end_iso, adopted_book_yen):
@@ -5528,10 +5578,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
 
                         if is_re_target:
                             scan_stats["relevant_tables"] += 1
-                            rf = capture_re_rollforward(
+                            for rf in capture_re_rollforwards(
                                 tbl, tbl_text, effective_context
-                            )
-                            if rf is not None:
+                            ):
                                 heading_matches = re.findall(
                                     r"(?:当連結会計年度|当事業年度)[(（][^)）]*[)）]",
                                     prev_text + tbl_text,
