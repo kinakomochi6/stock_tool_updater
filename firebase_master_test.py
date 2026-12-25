@@ -4975,18 +4975,24 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     # 会社固有の分岐は置かず、注記の文脈だけで対象を確定する。
     tbl_full_text = normalize_str(tbl_soup.get_text())
     context_text = (prev_text or "") + tbl_full_text
+    # その他有価証券の表の構造的な署名: 取得原価（取得価額）の列があり、
+    # 計上額（または時価）の列があり、「超える/超えない」の区分がある。
+    # 見出しの「その他有価証券」は表から離れた位置にあることが多く、
+    # 直前テキストだけでは確定できないため、表自体の署名で判定する。
+    has_cost = ("取得原価" in tbl_full_text or "取得価額" in tbl_full_text)
+    has_book = "計上額" in tbl_full_text or "時価" in tbl_full_text
+    has_section = ("超える" in tbl_full_text or "超えない" in tbl_full_text)
     reject_reason = None
     if any(x in context_text for x in ["償却累計額", "減損損失累計額", "増減表"]):
         reject_reason = "asset_schedule"
     elif "売却したその他有価証券" in (prev_text or "") or "売却した有価証券" in (prev_text or ""):
         reject_reason = "sold_securities"
+    elif "金銭の信託" in tbl_full_text and "その他有価証券" not in tbl_full_text:
+        reject_reason = "money_trust"
     elif not (
-        "その他有価証券" in context_text
-        or (
-            "有価証券" in context_text
-            and ("取得原価" in tbl_full_text or "取得価額" in tbl_full_text)
-            and "計上額" in tbl_full_text
-        )
+        has_cost
+        and has_book
+        and (has_section or "その他有価証券" in context_text or "有価証券" in context_text)
     ):
         reject_reason = "no_securities_context"
     if diagnostics is not None:

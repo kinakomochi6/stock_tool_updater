@@ -138,6 +138,31 @@ class ContextGateTest(unittest.TestCase):
         diag = {}
         got = m.analyze_securities_table(table(MONEY_TRUST), MONEY_TRUST_PREV, diag)
         self.assertEqual(got, 0)
+        self.assertEqual(diag.get("reject_reason"), "money_trust")
+
+    def test_afs_accepted_by_table_signature(self):
+        # 見出しが表から離れていて直前テキストにも表内にも「有価証券」が
+        # ない場合でも、取得原価・計上額・超える/超えない区分という
+        # 表自体の署名で採用される（実測で必要性を確認したパターン）。
+        got = m.analyze_securities_table(
+            table(AFS_WITH_SUBTOTAL), "当連結会計年度（2026年3月31日）"
+        )
+        self.assertEqual(got, 2_783_692 * 1000)
+
+    def test_fair_value_table_rejected(self):
+        # 金融商品の時価表: その他有価証券の行はあるが取得原価の列がない。
+        fv = """
+        <table>
+        <tr><td colspan="4">（単位：百万円）</td></tr>
+        <tr><td></td><td>連結貸借対照表計上額</td><td>時価</td><td>差額</td></tr>
+        <tr><td>有価証券 満期保有目的の債券</td><td>83,161</td><td>74,287</td><td>△8,873</td></tr>
+        <tr><td>関係会社株式</td><td>603,087</td><td>912,931</td><td>309,843</td></tr>
+        <tr><td>その他有価証券</td><td>100,050</td><td>100,050</td><td>―</td></tr>
+        </table>
+        """
+        diag = {}
+        got = m.analyze_securities_table(table(fv), "金融商品の時価等に関する事項", diag)
+        self.assertEqual(got, 0)
         self.assertEqual(diag.get("reject_reason"), "no_securities_context")
 
     def test_sold_securities_rejected(self):
