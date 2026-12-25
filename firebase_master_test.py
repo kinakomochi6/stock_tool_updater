@@ -5230,7 +5230,22 @@ def fetch_existing_company(readable_ref, code):
 
 
 # ★ 不動産と有価証券を両方取得するように拡張
-def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None):
+def download_edinet_zip(doc_id):
+    """書類ZIPを取得する（診断の並行比較と共有するため分離）。"""
+    url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
+    params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
+    for _ in range(3):
+        try:
+            res = requests.get(url, params=params, timeout=10)
+            if res.status_code == 200:
+                return res.content
+        except Exception:
+            pass
+        time.sleep(1)
+    return None
+
+
+def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None, zip_bytes=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
@@ -5255,19 +5270,22 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
         })
 
     z_data = None
-    for _ in range(3):
-        try: 
-            res = requests.get(url, params=params, timeout=10)
-            if res.status_code == 200:
-                z_data = io.BytesIO(res.content)
-                break
-        except Exception as exc:
-            if real_estate_diagnostics is not None:
-                real_estate_diagnostics["download_failures"].append(
-                    f"{type(exc).__name__}: {exc}"
-                )
-        time.sleep(1)
-        
+    if zip_bytes is not None:
+        z_data = io.BytesIO(zip_bytes)
+    else:
+        for _ in range(3):
+            try:
+                res = requests.get(url, params=params, timeout=10)
+                if res.status_code == 200:
+                    z_data = io.BytesIO(res.content)
+                    break
+            except Exception as exc:
+                if real_estate_diagnostics is not None:
+                    real_estate_diagnostics["download_failures"].append(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            time.sleep(1)
+
     if not z_data: return final_res
     
     try:
@@ -5293,6 +5311,12 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                             find_nearby_omission_markers(quick_text)
                         )
                     if not any(x in quick_text for x in ["不動産", "期末時価", "取得", "評価差", "評価益", "含み損益", "v", "z", "擾"]):
+                        # 診断: フィルタで落ちたファイルに有価証券注記の
+                        # マーカーがあれば記録する（到達率の切り分け用）
+                        if sec_diagnostics is not None and "その他有価証券" in quick_text:
+                            sec_diagnostics.setdefault(
+                                "files_skipped_by_filter_with_afs_marker", []
+                            ).append(h_file)
                         continue
                         
                     soup = BeautifulSoup(content_str, 'lxml')
@@ -5396,6 +5420,7 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                 sec_diagnostics.setdefault("tables", []).append({
                                     "skipped": True,
                                     "skip_reason": sec_skip_reason,
+                                    "stage": "excluded",
                                     "file": h_file,
                                     "table_index": table_index,
                                     "prev_text": prev_text[-500:],
@@ -5403,6 +5428,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                     "selected": False,
                                     "gain_oku": 0.0,
                                 })
+                                counts = sec_diagnostics.setdefault("stage_counts", {})
+                                key = f"excluded_{sec_skip_reason}"
+                                counts[key] = counts.get(key, 0) + 1
                         else:
                             has_acq = any(x in tbl_text for x in ["取得原価", "取得価額", "取得", "擾"])
                             has_diff = any(x in tbl_text for x in ["差額", "評価差額", "評価益", "含み損益"])
@@ -5414,7 +5442,23 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                 is_sec_target = True
                             elif has_acq and has_diff:
                                 is_sec_target = True
-                            
+
+                        if not is_sec_target and sec_diagnostics is not None:
+                            # 診断: 有価証券らしいのに候補にならなかった表を
+                            # 記録する（注記に届かない原因の切り分け用）
+                            if "有価証券" in tbl_text and ("取得原価" in tbl_text or "差額" in tbl_text):
+                                sec_diagnostics.setdefault("tables", []).append({
+                                    "stage": "not_candidate",
+                                    "file": h_file,
+                                    "table_index": table_index,
+                                    "prev_text": prev_text[-500:],
+                                    "table_text": tbl_text[:600],
+                                    "selected": False,
+                                    "gain_oku": 0.0,
+                                })
+                                counts = sec_diagnostics.setdefault("stage_counts", {})
+                                counts["not_candidate"] = counts.get("not_candidate", 0) + 1
+
                         if is_sec_target:
                             table_sec_diag = {} if sec_diagnostics is not None else None
                             sec_profit = analyze_securities_table(
@@ -5425,13 +5469,22 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                             if selected:
                                 final_res["Sec_Profit"] = sec_profit
                             if sec_diagnostics is not None:
+                                if table_sec_diag.get("reject_reason"):
+                                    stage = "context_reject"
+                                elif sec_profit > 0:
+                                    stage = "candidate_gain"
+                                else:
+                                    stage = "candidate_zero"
                                 table_sec_diag.update({
                                     "file": h_file,
                                     "table_index": table_index,
                                     "prev_text": prev_text[-500:],
                                     "table_text": tbl_text[:1500],
                                     "selected": selected,
+                                    "stage": stage,
                                 })
+                                counts = sec_diagnostics.setdefault("stage_counts", {})
+                                counts[stage] = counts.get(stage, 0) + 1
                                 sec_diagnostics.setdefault("tables", []).append(
                                     table_sec_diag
                                 )
@@ -5988,6 +6041,90 @@ def write_sec_diagnostics(debug_dir, code, diagnostics):
         json.dump(diagnostics, f, ensure_ascii=False, indent=2)
     return debug_path
 
+
+def lookup_doc_period_end(searcher, doc_id):
+    """検索済みの書類一覧から対象書類の期末日 (YYYY-MM-DD) を引く。"""
+    try:
+        df = getattr(searcher, "df_docs", None)
+        if df is None or getattr(df, "empty", True):
+            return None
+        rows = df[df["docID"] == doc_id]
+        if rows.empty:
+            return None
+        value = searcher._period_end_for_document(rows.iloc[0])
+        value = str(value or "").strip()
+        return value if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) else None
+    except Exception:
+        return None
+
+
+def run_shadow_comparison(zip_bytes, period_end, sec_diag):
+    """shadow.py との並行比較（診断専用。抽出結果には一切影響しない）。
+
+    同じZIPを shadow 側でも走査し、状態別の件数と、構造が一致した表の
+    gross/loss/net を sec_diag["shadow"] に記録する。shadow の値は
+    構造一致の確認用であり、公開値には使わない。
+    """
+    result = {"available": False, "period_end": period_end}
+    try:
+        import shadow as shadow_mod
+    except Exception as exc:
+        result["reason"] = f"shadow_unavailable:{type(exc).__name__}"
+        if sec_diag is not None:
+            sec_diag["shadow"] = result
+        return result
+    if not period_end:
+        result["reason"] = "period_unknown"
+        if sec_diag is not None:
+            sec_diag["shadow"] = result
+        return result
+    result["available"] = True
+    tmp_path = None
+    try:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+            tmp.write(zip_bytes)
+            tmp_path = tmp.name
+        for scope in ("group", "single"):
+            status_counts = {}
+            hits = []
+            files_with_tables = 0
+            for event in shadow_mod.scan(tmp_path, period_end, scope):
+                status = event.get("status")
+                if status:
+                    status_counts[status] = status_counts.get(status, 0) + 1
+                if event.get("tables"):
+                    files_with_tables += 1
+                if status == "shadow_only":
+                    hits.append({
+                        "file": event.get("file"),
+                        "table": event.get("table"),
+                        "gross_oku": round(event["gross"] / 100000000, 2),
+                        "loss_oku": round(event["loss"] / 100000000, 2),
+                        "net_oku": round(event["net"] / 100000000, 2),
+                        "carrying_oku": round(event["carrying"] / 100000000, 2),
+                        "cost_oku": round(event["cost"] / 100000000, 2),
+                        "unit": event.get("unit"),
+                    })
+            result[scope] = {
+                "status_counts": status_counts,
+                "files_with_tables": files_with_tables,
+                "hits": hits,
+            }
+    except Exception as exc:
+        result["available"] = False
+        result["reason"] = f"shadow_error:{type(exc).__name__}"
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    if sec_diag is not None:
+        sec_diag["shadow"] = result
+    return result
+
 def get_all_listed_codes():
     url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
     print("JPXから上場銘柄リストを取得中...")
@@ -6393,8 +6530,13 @@ def main():
                         )
                 if re_sec_data is None:
                     sec_diag = {} if (args.debug_sec or args.debug_bs) else None
+                    zip_bytes = (
+                        download_edinet_zip(re_doc_id)
+                        if sec_diag is not None
+                        else None
+                    )
                     re_sec_data = analyze_real_estate_and_securities_html(
-                        re_doc_id, sec_diagnostics=sec_diag
+                        re_doc_id, sec_diagnostics=sec_diag, zip_bytes=zip_bytes
                     )
                     if sec_diag is not None:
                         debug_path = write_sec_diagnostics(
@@ -6425,6 +6567,31 @@ def main():
                             + json.dumps(compact, ensure_ascii=False)
                             + " [SEC-DIAG-END]"
                         )
+                        # shadow.py との並行比較（診断専用・抽出には影響しない）
+                        if zip_bytes:
+                            shadow_res = run_shadow_comparison(
+                                zip_bytes,
+                                lookup_doc_period_end(searcher, re_doc_id),
+                                sec_diag,
+                            )
+                            shadow_compact = {
+                                "doc_id": re_doc_id,
+                                "ours_final_oku": sec_diag.get(
+                                    "final_sec_profit_oku"
+                                ),
+                                "ours_stage_counts": sec_diag.get(
+                                    "stage_counts", {}
+                                ),
+                                "files_skipped_by_filter_with_afs_marker": sec_diag.get(
+                                    "files_skipped_by_filter_with_afs_marker", []
+                                ),
+                                "shadow": shadow_res,
+                            }
+                            print(
+                                "[SHADOW-BEGIN] "
+                                + json.dumps(shadow_compact, ensure_ascii=False)
+                                + " [SHADOW-END]"
+                            )
                 combined_data.update(re_sec_data)
                 combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
                 combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
