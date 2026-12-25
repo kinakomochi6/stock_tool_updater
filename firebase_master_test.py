@@ -5327,12 +5327,20 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
     様式A（項目が行ラベル・値列が1つ）と様式B（項目が列見出し）に
     対応し、取り出せた表のリストを返す。
     """
+    debug = getattr(capture_re_rollforwards, "_debug_sink", None)
     if "期首残高" not in tbl_text or "期末残高" not in tbl_text:
+        if debug is not None and ("残高" in tbl_text or "時価" in tbl_text):
+            debug.append({"reason": "no_opening_or_closing_label",
+                          "text": tbl_text[:300]})
         return []
     if "増減" not in tbl_text:
+        if debug is not None:
+            debug.append({"reason": "no_change_label", "text": tbl_text[:300]})
         return []
     multiplier = find_unit(tbl_text) or find_unit(prev_text)
     if multiplier is None:
+        if debug is not None:
+            debug.append({"reason": "unit_not_found", "text": tbl_text[:300]})
         return []
     rows = []
     for tr in tbl.find_all("tr"):
@@ -5345,6 +5353,9 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
         return int(v) if v is not None and float(v).is_integer() else v
 
     results = []
+    if debug is not None:
+        debug.append({"reason": "labels_found_checking_layout",
+                      "text": tbl_text[:300]})
     # 様式B: 項目が列見出し（標準的な賃貸等不動産の注記様式）
     header_idx = None
     cols = {}
@@ -5487,6 +5498,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
     structural_candidates = []
     re_rollforwards = []
+    rf_debug = [] if real_estate_diagnostics is not None else None
+    if rf_debug is not None:
+        capture_re_rollforwards._debug_sink = rf_debug
     independent_candidates = []
     scan_stats = {
         "html_files_total": 0,
@@ -5824,6 +5838,9 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                 re_rollforwards, doc_end_iso, publishable_book
             )
         )
+        if rf_debug is not None:
+            real_estate_diagnostics["rollforward_debug"] = rf_debug[:10]
+            capture_re_rollforwards._debug_sink = None
     if sec_diagnostics is not None:
         sec_diagnostics["doc_id"] = doc_id
         sec_diagnostics["final_sec_profit_oku"] = sec_oku
@@ -7135,6 +7152,9 @@ def main():
                                 "market_oku": re_sec_data.get("不動産_時価_億"),
                                 "rollforward_check": re_diag.get(
                                     "rollforward_check"
+                                ),
+                                "rollforward_debug": re_diag.get(
+                                    "rollforward_debug"
                                 ),
                             }
                             print(
