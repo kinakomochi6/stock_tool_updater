@@ -1,0 +1,102 @@
+"""不動産ロールフォワード照合（PR3）のテスト。
+
+期首 + 増減 = 期末 の検算と、期末残高と採用簿価の一致を確認する。
+単位が明記されていない表は推定で補わない。
+"""
+import sys
+import types
+import unittest
+
+try:
+    import firebase_admin  # noqa: F401
+except ImportError:
+    _stub = types.ModuleType("firebase_admin")
+    _stub.credentials = types.SimpleNamespace()
+    _stub.firestore = types.SimpleNamespace(SERVER_TIMESTAMP=object())
+    sys.modules["firebase_admin"] = _stub
+try:
+    import yfinance  # noqa: F401
+except ImportError:
+    sys.modules["yfinance"] = types.ModuleType("yfinance")
+
+from bs4 import BeautifulSoup
+
+import firebase_master_test as m
+
+ROLLFORWARD_HTML = """
+<table>
+<tr><th></th><th>賃貸等不動産（百万円）</th></tr>
+<tr><td>期首残高</td><td>50,000</td></tr>
+<tr><td>期中増減額</td><td>△1,500</td></tr>
+<tr><td>期末残高</td><td>48,500</td></tr>
+<tr><td>期末時価</td><td>120,000</td></tr>
+</table>
+"""
+
+
+def soup_of(html):
+    return BeautifulSoup(html, "lxml").find("table")
+
+
+class TestCaptureRollforward(unittest.TestCase):
+    def test_captures_three_values(self):
+        tbl = soup_of(ROLLFORWARD_HTML)
+        text = m.normalize_str(tbl.get_text())
+        rf = m.capture_re_rollforward(tbl, text, "賃貸等不動産関係")
+        self.assertIsNotNone(rf)
+        self.assertEqual(rf["opening"], 50000)
+        self.assertEqual(rf["change"], -1500)
+        self.assertEqual(rf["closing"], 48500)
+        self.assertEqual(rf["multiplier"], 1000000)
+
+    def test_unit_required(self):
+        html = ROLLFORWARD_HTML.replace("（百万円）", "")
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        self.assertIsNone(m.capture_re_rollforward(tbl, text, "賃貸等不動産"))
+
+    def test_missing_change_returns_none(self):
+        html = ROLLFORWARD_HTML.replace(
+            "<tr><td>期中増減額</td><td>△1,500</td></tr>", ""
+        )
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        self.assertIsNone(m.capture_re_rollforward(tbl, text, "賃貸等不動産"))
+
+
+class TestEvaluateRollforward(unittest.TestCase):
+    def rf(self, heading, opening, change, closing):
+        return {
+            "opening": opening, "change": change, "closing": closing,
+            "multiplier": 1000000, "period_heading": heading,
+            "file": "f.htm", "table_index": 1,
+        }
+
+    def test_arithmetic_and_book_match(self):
+        rfs = [self.rf("当連結会計年度（2026年3月31日）", 50000, -1500, 48500)]
+        out = m.evaluate_re_rollforward(rfs, "2026-03-31", 48500 * 1000000)
+        self.assertTrue(out["current_arithmetic_ok"])
+        self.assertTrue(out["closing_matches_book"])
+
+    def test_book_mismatch_detected(self):
+        rfs = [self.rf("当連結会計年度（2026年3月31日）", 50000, -1500, 48500)]
+        out = m.evaluate_re_rollforward(rfs, "2026-03-31", 60000 * 1000000)
+        self.assertTrue(out["current_arithmetic_ok"])
+        self.assertFalse(out["closing_matches_book"])
+
+    def test_arithmetic_break_detected(self):
+        rfs = [self.rf("当連結会計年度（2026年3月31日）", 50000, -1500, 40000)]
+        out = m.evaluate_re_rollforward(rfs, "2026-03-31", 40000 * 1000000)
+        self.assertFalse(out["current_arithmetic_ok"])
+
+    def test_prior_link(self):
+        rfs = [
+            self.rf("当連結会計年度（2025年3月31日）", 48000, 2000, 50000),
+            self.rf("当連結会計年度（2026年3月31日）", 50000, -1500, 48500),
+        ]
+        out = m.evaluate_re_rollforward(rfs, "2026-03-31", 48500 * 1000000)
+        self.assertTrue(out["opening_matches_prior_closing"])
+
+
+if __name__ == "__main__":
+    unittest.main()

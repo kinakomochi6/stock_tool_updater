@@ -5320,11 +5320,108 @@ def sec_skip_decision(prev_text, tbl_text):
     return None
 
 
+def capture_re_rollforward(tbl, tbl_text, prev_text):
+    """賃貸等不動産のロールフォワード表（期首・増減・期末）を取り出す。
+
+    単位が明記されていない表と、3項目が揃わない表は対象外（None）。
+    戻り値は表示単位の数値と倍率。
+    """
+    if "期首残高" not in tbl_text or "期末残高" not in tbl_text:
+        return None
+    if "増減" not in tbl_text:
+        return None
+    multiplier = find_unit(tbl_text) or find_unit(prev_text)
+    if multiplier is None:
+        return None
+    values = {}
+    for tr in tbl.find_all("tr"):
+        cells = [normalize_str(c.get_text())
+                 for c in tr.find_all(["td", "th"])]
+        if not cells:
+            continue
+        label = cells[0]
+        key = None
+        if "期首残高" in label:
+            key = "opening"
+        elif "期末残高" in label:
+            key = "closing"
+        elif "増減" in label:
+            key = "change"
+        if key is None or key in values:
+            continue
+        for cell in cells[1:]:
+            v = parse_securities_number(cell)
+            if v is not None:
+                values[key] = int(v) if float(v).is_integer() else v
+                break
+    if not all(k in values for k in ("opening", "change", "closing")):
+        return None
+    return {**values, "multiplier": multiplier}
+
+
+def evaluate_re_rollforward(rollforwards, doc_end_iso, adopted_book_yen):
+    """ロールフォワード照合（診断専用・本番値には影響しない）。
+
+    - 各表: 期首 + 増減 = 期末（guard_v6.roll）
+    - 当期表: 期末残高 = 採用した簿価 か
+    - 前期表がある場合: 当期の期首 = 前期の期末 か
+    """
+    import guard_v6
+    result = {"captured": len(rollforwards), "tables": []}
+    entries = []
+    for rf in rollforwards:
+        end = guard_v6.header_end(rf.get("period_heading") or "")
+        entry = {
+            "end": end,
+            "closing_yen": rf["closing"] * rf["multiplier"],
+            "opening_yen": rf["opening"] * rf["multiplier"],
+            "change_yen": rf["change"] * rf["multiplier"],
+            "multiplier": rf["multiplier"],
+        }
+        entries.append(entry)
+        result["tables"].append(entry)
+    current = None
+    prior = None
+    if doc_end_iso:
+        for entry in entries:
+            if entry["end"] == doc_end_iso:
+                current = entry
+            elif entry["end"] and entry["end"] < doc_end_iso:
+                if prior is None or entry["end"] > prior["end"]:
+                    prior = entry
+    for entry in entries:
+        previous = None
+        if entry is current and prior is not None:
+            previous = prior["closing_yen"]
+        entry["roll"] = guard_v6.roll(
+            entry["opening_yen"], entry["change_yen"],
+            entry["closing_yen"], previous, entry["multiplier"],
+        )
+        entry["arithmetic_ok"] = entry["roll"] in ("pass", "partial")
+    if current is not None:
+        result["current_end"] = current["end"]
+        result["current_arithmetic_ok"] = current["arithmetic_ok"]
+        result["current_roll"] = current["roll"]
+        if prior is not None:
+            result["opening_matches_prior_closing"] = (
+                current["roll"] == "pass"
+            )
+        if adopted_book_yen:
+            tol = max(2 * current["multiplier"],
+                      abs(current["closing_yen"]) * 0.001)
+            result["closing_matches_book"] = (
+                abs(current["closing_yen"] - adopted_book_yen) <= tol
+            )
+            result["adopted_book_yen"] = adopted_book_yen
+    return result
+
+
 def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None, zip_bytes=None, sec_candidates_out=None, sec_selection_out=None, doc_end_iso=None, sec_issuer=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
     structural_candidates = []
+    re_rollforwards = []
     independent_candidates = []
     scan_stats = {
         "html_files_total": 0,
@@ -5431,6 +5528,21 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
 
                         if is_re_target:
                             scan_stats["relevant_tables"] += 1
+                            rf = capture_re_rollforward(
+                                tbl, tbl_text, effective_context
+                            )
+                            if rf is not None:
+                                heading_matches = re.findall(
+                                    r"(?:当連結会計年度|当事業年度)[(（][^)）]*[)）]",
+                                    prev_text + tbl_text,
+                                )
+                                rf["period_heading"] = (
+                                    heading_matches[-1]
+                                    if heading_matches else None
+                                )
+                                rf["file"] = h_file
+                                rf["table_index"] = table_index
+                                re_rollforwards.append(rf)
                             structural_candidates.append(extract_table_candidate(
                                 tbl,
                                 effective_context,
@@ -5642,6 +5754,12 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
         real_estate_diagnostics["legacy_market_value_oku"] = legacy_m_oku
         real_estate_diagnostics["final_book_value_oku"] = b_oku
         real_estate_diagnostics["final_market_value_oku"] = m_oku
+        real_estate_diagnostics["rollforwards"] = re_rollforwards
+        real_estate_diagnostics["rollforward_check"] = (
+            evaluate_re_rollforward(
+                re_rollforwards, doc_end_iso, publishable_book
+            )
+        )
     if sec_diagnostics is not None:
         sec_diagnostics["doc_id"] = doc_id
         sec_diagnostics["final_sec_profit_oku"] = sec_oku
@@ -6866,8 +6984,10 @@ def main():
                     )
                     sec_candidates_out = []
                     sec_selection_out = {}
+                    re_diag = {} if sec_diag is not None else None
                     re_sec_data = analyze_real_estate_and_securities_html(
-                        re_doc_id, sec_diagnostics=sec_diag, zip_bytes=zip_bytes,
+                        re_doc_id, real_estate_diagnostics=re_diag,
+                        sec_diagnostics=sec_diag, zip_bytes=zip_bytes,
                         sec_candidates_out=sec_candidates_out,
                         sec_selection_out=sec_selection_out,
                         doc_end_iso=_guard_doc_end(searcher, re_doc_id),
@@ -6944,6 +7064,20 @@ def main():
                             + json.dumps(guard_compact, ensure_ascii=False)
                             + " [GUARDV6-END]"
                         )
+                        if re_diag is not None:
+                            rf_compact = {
+                                "doc_id": re_doc_id,
+                                "book_oku": re_sec_data.get("不動産_簿価_億"),
+                                "market_oku": re_sec_data.get("不動産_時価_億"),
+                                "rollforward_check": re_diag.get(
+                                    "rollforward_check"
+                                ),
+                            }
+                            print(
+                                "[RE-ROLLFORWARD-BEGIN] "
+                                + json.dumps(rf_compact, ensure_ascii=False)
+                                + " [RE-ROLLFORWARD-END]"
+                            )
                 combined_data.update(re_sec_data)
                 combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
                 combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
