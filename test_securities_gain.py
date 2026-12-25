@@ -7,10 +7,17 @@ import sys
 import types
 import unittest
 
-for _name in ("firebase_admin", "yfinance"):
-    sys.modules.setdefault(_name, types.ModuleType(_name))
-sys.modules["firebase_admin"].credentials = types.SimpleNamespace()
-sys.modules["firebase_admin"].firestore = types.SimpleNamespace()
+try:
+    import firebase_admin  # noqa: F401
+except ImportError:
+    _stub = types.ModuleType("firebase_admin")
+    _stub.credentials = types.SimpleNamespace()
+    _stub.firestore = types.SimpleNamespace(SERVER_TIMESTAMP=object())
+    sys.modules["firebase_admin"] = _stub
+try:
+    import yfinance  # noqa: F401
+except ImportError:
+    sys.modules["yfinance"] = types.ModuleType("yfinance")
 
 from bs4 import BeautifulSoup
 
