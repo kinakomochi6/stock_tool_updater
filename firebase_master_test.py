@@ -1368,6 +1368,53 @@ def load_edinet_code_map():
     return result
 
 
+def normalize_filer_name(name):
+    """EDINET提出者名を ★企業名 の表記（株式会社なし）にそろえる。"""
+    n = str(name or "").replace("　", " ").strip()
+    n = re.sub(r"\s+", " ", n)
+    if n.startswith("株式会社"):
+        n = n[len("株式会社"):].strip()
+    if n.endswith("株式会社"):
+        n = n[:-len("株式会社")].strip()
+    return n
+
+
+def filer_name_from_docs(searcher, code):
+    """取得済み書類一覧（df_docs）から当該証券コードの最新の
+    提出者名を引く。EDINETコード一覧では証券コードが空欄の提出者
+    （地方単独上場・上場廃止など）でも、実際に提出された書類には
+    提出者名が載っているため、こちらが確実な名前ソースになる。"""
+    if searcher is None:
+        return ""
+    df = getattr(searcher, "df_docs", None)
+    if df is None or getattr(df, "empty", True):
+        return ""
+    try:
+        sec_codes = df["secCode"].fillna("").astype(str).str.strip()
+        matched = df[sec_codes.isin({str(code), f"{code}0"})]
+        if matched.empty:
+            return ""
+        if "submitDateTime" in matched.columns:
+            matched = matched.sort_values("submitDateTime")
+        names = matched["filerName"].fillna("").astype(str).tolist()
+        for name in reversed(names):
+            resolved = normalize_filer_name(name)
+            if resolved:
+                return resolved
+    except Exception:
+        return ""
+    return ""
+
+
+def resolve_placeholder_company_name(code, company_name, searcher):
+    """企業名が名称不明プレースホルダの場合だけ、EDINET提出者名で
+    置き換える。実名が既にある会社には触らない。"""
+    name = str(company_name or "")
+    if name and "不明" not in name and "東証以外" not in name:
+        return company_name
+    return filer_name_from_docs(searcher, code) or company_name
+
+
 def is_tokyo_pro_market(market):
     return "PRO Market" in str(market or "")
 
@@ -6645,6 +6692,9 @@ def main():
         print(f"\n[{i}/{total_count}] {code} 処理中...")
         comp_info = info_dict.get(code, {})
         company_name = comp_info.get("name", "名称不明")
+        company_name = resolve_placeholder_company_name(
+            code, company_name, searcher
+        )
         market = comp_info.get("market", "")
         sector = comp_info.get("sector", "")
 
