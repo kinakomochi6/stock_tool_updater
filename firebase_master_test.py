@@ -5015,6 +5015,7 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     # 当期グループの列だけを抽出対象にする。前期の差額列を掴むと
     # 前期分を当期分として誤採用するため。
     period_cols = None
+    period_header_text = None
     for r in range(min(5, rows)):
         row_texts = [normalize_str(df.iloc[r, c]) for c in range(cols)]
         joined = "".join(row_texts)
@@ -5028,10 +5029,12 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
             cand = {c for c in range(cols) if cur_marker in row_texts[c]}
             if cand:
                 period_cols = cand
+                period_header_text = row_texts[sorted(cand)[0]]
             break
     if diagnostics is not None:
         diagnostics["period_restricted"] = period_cols is not None
         diagnostics["period_cols"] = sorted(period_cols) if period_cols else []
+        diagnostics["period_header_text"] = period_header_text
 
     is_valid_table = False
     diff_col_idx = -1
@@ -5083,6 +5086,8 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
 
     found_values = []
     subtotal_value = None
+    subtotal_book = None
+    subtotal_cost = None
     in_exceed_section = False
 
     for r in range(rows):
@@ -5106,6 +5111,24 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
                     # （二重計上の防止）。複数ある場合は最初のものを採用する。
                     if subtotal_value is None:
                         subtotal_value = val
+                        # 小計行の計上額・取得原価も記録する（並行比較
+                        # guard_v6 が A-B=C を独立に検算するために使う）
+                        row_vals = []
+                        for c2 in range(cols):
+                            if period_cols is not None and c2 not in period_cols:
+                                continue
+                            v2 = parse_securities_number(df.iloc[r, c2])
+                            if v2 is not None:
+                                row_vals.append(v2)
+                        for a2 in sorted(set(row_vals), reverse=True):
+                            hit = None
+                            for b2 in sorted(set(row_vals)):
+                                if b2 >= 0 and a2 >= val and abs(a2 - b2 - val) <= max(5, a2 * 0.001):
+                                    hit = (a2, b2)
+                                    break
+                            if hit:
+                                subtotal_book, subtotal_cost = hit
+                                break
                 elif "うち" in row_label:
                     # 「うち外国債券」等の内訳行は上位区分に含まれるため
                     # 合算対象にしない。
@@ -5124,6 +5147,8 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     if diagnostics is not None:
         diagnostics["found_values"] = found_values
         diagnostics["subtotal_value"] = subtotal_value
+        diagnostics["subtotal_book"] = subtotal_book
+        diagnostics["subtotal_cost"] = subtotal_cost
         diagnostics["gain_oku"] = round(gain_yen / 100000000, 3)
     if gain_yen > MAX_SECURITIES_GAIN_YEN:
         return 0
@@ -6171,6 +6196,139 @@ def run_shadow_comparison(zip_bytes, period_end, sec_diag):
         sec_diag["shadow"] = result
     return result
 
+
+def _as_int_or_none(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True):
+    """guard_v6 判定層との並行比較（診断専用・非公開。抽出には影響しない）。
+
+    現行抽出が採用した候補表から、根拠のある項目だけを使って
+    guard_v6.Candidate を組み立て、decide() の判定を記録する。
+    - 期間: 書類一覧の生 periodEnd を正とし、推測した日付は使わない
+    - スコープ: 表自身の見出し（連結貸借対照表）や節の文脈に根拠が
+      ある場合だけ設定し、根拠がなければ比較不能として記録する
+    - 単位: 表に明記された場合だけ倍率を渡し、既定の仮定は渡さない
+    - B/S: 円整数の残高が手元にないため bs=None で判定する
+      （判定は candidate / bs_missing 止まりになるのが正常）
+    """
+    result = {"available": False}
+    try:
+        import guard_v6
+    except Exception as exc:
+        result["reason"] = f"guard_v6_unavailable:{type(exc).__name__}"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
+    # 対象書類の生 periodEnd（一意に定まる場合だけ使う）
+    end_iso = None
+    try:
+        df = getattr(searcher, "df_docs", None)
+        if df is not None and not getattr(df, "empty", True):
+            rows = df[df["docID"] == doc_id]
+            if len(rows) == 1:
+                end_iso = guard_v6.header_end(str(rows.iloc[0].get("periodEnd", "")))
+    except Exception:
+        end_iso = None
+    if not end_iso:
+        result["reason"] = "period_unknown"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
+    candidates = []
+    skipped = []
+    for t in sec_diag.get("tables", []):
+        if t.get("stage") != "candidate_gain":
+            continue
+        ref = f"{t.get('file')}#table{t.get('table_index')}"
+        gross = _as_int_or_none(t.get("subtotal_value"))
+        if gross is None:
+            skipped.append({"ref": ref, "reason": "detail_sum_not_supported"})
+            continue
+        book = _as_int_or_none(t.get("subtotal_book"))
+        cost = _as_int_or_none(t.get("subtotal_cost"))
+        tbl_text = t.get("table_text", "")
+        prev_text = t.get("prev_text", "")
+        if "連結貸借対照表" in tbl_text or "連結財務諸表" in prev_text:
+            scope = "consolidated"
+        elif "個別財務諸表" in prev_text:
+            scope = "standalone"
+        else:
+            scope = "unknown"
+        cand_end = None
+        evidence = "unknown"
+        if t.get("period_restricted") and t.get("period_header_text"):
+            cand_end = guard_v6.header_end(t["period_header_text"])
+            evidence = "dated_group" if cand_end else "unknown"
+        if not cand_end:
+            found_ends = set()
+            for m in re.finditer(
+                r"(?:当連結会計年度|当事業年度)（[^）]*）",
+                tbl_text + prev_text,
+            ):
+                e = guard_v6.header_end(m.group(0))
+                if e:
+                    found_ends.add(e)
+            if len(found_ends) == 1:
+                cand_end = found_ends.pop()
+                evidence = "unique_local_date"
+        multiplier = t.get("unit_multiplier") if t.get("unit_explicit") else None
+        checked = (
+            t.get("reject_reason") is None
+            and book is not None
+            and cost is not None
+            and abs(book - cost - gross) <= 1
+            and multiplier is not None
+        )
+        candidates.append(guard_v6.Candidate(
+            ref=ref,
+            end=cand_end,
+            scope=scope,
+            multiplier=multiplier,
+            book=book,
+            cost=cost,
+            gross=gross,
+            evidence=evidence,
+            section="afs_positive",
+            checked=checked,
+            issuer=code,
+            doc_id=doc_id,
+        ))
+    result["candidates"] = [
+        {
+            "ref": c.ref, "end": c.end, "scope": c.scope,
+            "multiplier": c.multiplier, "book": c.book, "cost": c.cost,
+            "gross": c.gross, "evidence": c.evidence, "checked": c.checked,
+        }
+        for c in candidates
+    ]
+    result["skipped_candidates"] = skipped
+    scopes = {c.scope for c in candidates}
+    if len(scopes) != 1 or "unknown" in scopes:
+        result["reason"] = "scope_unknown"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
+    doc = guard_v6.Doc(
+        doc_id=doc_id, end=end_iso, scope=scopes.pop(),
+        source="periodEnd", issuer=code,
+    )
+    result["available"] = True
+    result["doc"] = {"end": doc.end, "scope": doc.scope, "source": doc.source}
+    result["decision"] = guard_v6.decide(
+        doc, candidates, bs=None, complete=scan_complete
+    )
+    if sec_diag is not None:
+        sec_diag["guard_v6"] = result
+    return result
+
 def get_all_listed_codes():
     url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
     print("JPXから上場銘柄リストを取得中...")
@@ -6638,6 +6796,22 @@ def main():
                                 + json.dumps(shadow_compact, ensure_ascii=False)
                                 + " [SHADOW-END]"
                             )
+                        # guard_v6 判定層との並行比較（診断専用・非公開）
+                        guard_res = run_guard_v6_comparison(
+                            searcher, re_doc_id, code, sec_diag
+                        )
+                        guard_compact = {
+                            "doc_id": re_doc_id,
+                            "ours_final_oku": sec_diag.get(
+                                "final_sec_profit_oku"
+                            ),
+                            "guard_v6": guard_res,
+                        }
+                        print(
+                            "[GUARDV6-BEGIN] "
+                            + json.dumps(guard_compact, ensure_ascii=False)
+                            + " [GUARDV6-END]"
+                        )
                 combined_data.update(re_sec_data)
                 combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
                 combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
