@@ -5010,11 +5010,35 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     rows, cols = df.shape
     if rows < 2 or cols < 2: return 0
 
+    # --- 期間列の制限（前期・当期の横並び様式） ---
+    # 期間見出し行に前期グループと当期グループが併記されている表では、
+    # 当期グループの列だけを抽出対象にする。前期の差額列を掴むと
+    # 前期分を当期分として誤採用するため。
+    period_cols = None
+    for r in range(min(5, rows)):
+        row_texts = [normalize_str(df.iloc[r, c]) for c in range(cols)]
+        joined = "".join(row_texts)
+        cur_marker = None
+        for marker in ("当連結会計年度", "当事業年度"):
+            if marker in joined:
+                cur_marker = marker
+                break
+        has_prior = ("前連結会計年度" in joined or "前事業年度" in joined)
+        if cur_marker and has_prior:
+            cand = {c for c in range(cols) if cur_marker in row_texts[c]}
+            if cand:
+                period_cols = cand
+            break
+    if diagnostics is not None:
+        diagnostics["period_restricted"] = period_cols is not None
+        diagnostics["period_cols"] = sorted(period_cols) if period_cols else []
+
     is_valid_table = False
     diff_col_idx = -1
     for r in range(rows):
         row_values = []
         for c in range(cols):
+            if period_cols is not None and c not in period_cols: continue
             v = parse_securities_number(df.iloc[r, c])
             if v is not None: row_values.append((c, v))
         
@@ -5036,12 +5060,14 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     if not is_valid_table:
         diff_col_idx = -1
         for c in range(cols):
+            if period_cols is not None and c not in period_cols: continue
             col_text = "".join([normalize_str(df.iloc[r, c]) for r in range(min(5, rows))])
             if any(x in col_text for x in ["差額", "評価差額", "評価益", "含み損益"]): 
                 diff_col_idx = c
                 break
         if diff_col_idx == -1:
             for c in range(cols):
+                if period_cols is not None and c not in period_cols: continue
                 for r in range(min(10, rows)):
                     norm_val = normalize_str(df.iloc[r, c])
                     if any(x in norm_val for x in ["差額", "評価差額", "評価益", "含み損益"]):
@@ -5110,7 +5136,7 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
 # 全表解析をスキップして保存済みの値を再利用する。
 # 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
 # ==========================================
-RE_SEC_CACHE_VERSION = "guard-v4"
+RE_SEC_CACHE_VERSION = "guard-v5"
 RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
 RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
 RE_SEC_VALUE_FIELDS = (
@@ -5242,6 +5268,23 @@ def download_edinet_zip(doc_id):
         except Exception:
             pass
         time.sleep(1)
+    return None
+
+
+def sec_skip_decision(prev_text, tbl_text):
+    """有価証券解析の除外判定。除外理由の文字列か None を返す。
+
+    前期・当期が横並びの表（前期列と当期列が同じ表にある様式）は、
+    直前テキストの前期マーカーだけで表ごと除外すると当期分まで
+    失うため、表自体に当期の列グループ見出しがある場合は除外しない
+    （当期列だけの抽出は analyze_securities_table の期間制限が行う）。
+    """
+    if "前連結" in prev_text or "前事業" in prev_text or "前期" in prev_text:
+        if "当連結会計年度" in tbl_text or "当事業年度" in tbl_text:
+            return None
+        return "prior_period_context"
+    if "株主資本" in prev_text or "自己株式" in prev_text:
+        return "equity_context"
     return None
 
 
@@ -5408,15 +5451,11 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
 
                         # 有価証券の解析
                         is_sec_target = False
-                        sec_skip_reason = None
-                        if "前連結" in prev_text or "前事業" in prev_text or "前期" in prev_text:
-                            sec_skip_reason = "prior_period_context"
-                        elif "株主資本" in prev_text or "自己株式" in prev_text:
-                            sec_skip_reason = "equity_context"
+                        sec_skip_reason = sec_skip_decision(prev_text, tbl_text)
                         if sec_skip_reason:
                             # 除外された有価証券らしい表は診断に残す
                             # （本命の注記がなぜ外れたかを追えるようにする）
-                            if sec_diagnostics is not None and "有価証券" in tbl_text and ("取得原価" in tbl_text or "差額" in tbl_text):
+                            if sec_diagnostics is not None and ("取得原価" in tbl_text or "差額" in tbl_text) and ("有価証券" in tbl_text or "取得原価" in tbl_text):
                                 sec_diagnostics.setdefault("tables", []).append({
                                     "skipped": True,
                                     "skip_reason": sec_skip_reason,
@@ -5446,7 +5485,7 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                         if not is_sec_target and sec_diagnostics is not None:
                             # 診断: 有価証券らしいのに候補にならなかった表を
                             # 記録する（注記に届かない原因の切り分け用）
-                            if "有価証券" in tbl_text and ("取得原価" in tbl_text or "差額" in tbl_text):
+                            if ("取得原価" in tbl_text or "差額" in tbl_text) and ("有価証券" in tbl_text or "取得原価" in tbl_text):
                                 sec_diagnostics.setdefault("tables", []).append({
                                     "stage": "not_candidate",
                                     "file": h_file,
