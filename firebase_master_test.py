@@ -5161,7 +5161,7 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
 # 全表解析をスキップして保存済みの値を再利用する。
 # 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
 # ==========================================
-RE_SEC_CACHE_VERSION = "guard-v5"
+RE_SEC_CACHE_VERSION = "guard-v6"
 RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
 RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
 RE_SEC_VALUE_FIELDS = (
@@ -5320,7 +5320,7 @@ def sec_skip_decision(prev_text, tbl_text):
     return None
 
 
-def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None, zip_bytes=None):
+def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None, zip_bytes=None, sec_candidates_out=None, sec_selection_out=None, doc_end_iso=None, sec_issuer=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
@@ -5531,7 +5531,7 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                 counts["not_candidate"] = counts.get("not_candidate", 0) + 1
 
                         if is_sec_target:
-                            table_sec_diag = {} if sec_diagnostics is not None else None
+                            table_sec_diag = {} if (sec_diagnostics is not None or sec_candidates_out is not None) else None
                             sec_profit = analyze_securities_table(
                                 tbl, prev_text, table_sec_diag
                             )
@@ -5539,7 +5539,7 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                             selected = sec_profit > final_res["Sec_Profit"]
                             if selected:
                                 final_res["Sec_Profit"] = sec_profit
-                            if sec_diagnostics is not None:
+                            if table_sec_diag is not None:
                                 if table_sec_diag.get("reject_reason"):
                                     stage = "context_reject"
                                 elif sec_profit > 0:
@@ -5565,16 +5565,34 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                     "selected": selected,
                                     "stage": stage,
                                 })
-                                counts = sec_diagnostics.setdefault("stage_counts", {})
-                                counts[stage] = counts.get(stage, 0) + 1
-                                sec_diagnostics.setdefault("tables", []).append(
-                                    table_sec_diag
-                                )
+                                if sec_diagnostics is not None:
+                                    counts = sec_diagnostics.setdefault("stage_counts", {})
+                                    counts[stage] = counts.get(stage, 0) + 1
+                                    sec_diagnostics.setdefault("tables", []).append(
+                                        table_sec_diag
+                                    )
+                                if sec_candidates_out is not None:
+                                    sec_candidates_out.append(table_sec_diag)
     except Exception as exc:
         if real_estate_diagnostics is not None:
             real_estate_diagnostics["errors"].append(
                 f"{type(exc).__name__}: {exc}"
             )
+
+    # guard_v6 による採用値の決定（期間・スコープを照合できた候補が
+    # ある場合だけ最大値採用を置き換える。それ以外は従来値を維持し、
+    # 理由を sec_selection_out に記録する）
+    if sec_candidates_out is not None:
+        selection = select_securities_value_with_end(
+            doc_end_iso, doc_id, sec_issuer or doc_id,
+            sec_candidates_out, final_res["Sec_Profit"],
+        )
+        if selection.get("source") == "guard_v6":
+            final_res["Sec_Profit"] = selection["yen"]
+        if sec_selection_out is not None:
+            sec_selection_out.update(selection)
+        if sec_diagnostics is not None:
+            sec_diagnostics["guard_v6_selection"] = selection
 
     legacy_b_oku = round(final_res["Book"] / 100000000, 2)
     legacy_m_oku = round(final_res["Market"] / 100000000, 2)
@@ -6239,23 +6257,78 @@ def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True
             sec_diag["guard_v6"] = result
         return result
     # 対象書類の生 periodEnd（一意に定まる場合だけ使う）
-    end_iso = None
-    try:
-        df = getattr(searcher, "df_docs", None)
-        if df is not None and not getattr(df, "empty", True):
-            rows = df[df["docID"] == doc_id]
-            if len(rows) == 1:
-                end_iso = guard_v6.header_end(str(rows.iloc[0].get("periodEnd", "")))
-    except Exception:
-        end_iso = None
+    end_iso = _guard_doc_end(searcher, doc_id)
     if not end_iso:
         result["reason"] = "period_unknown"
         if sec_diag is not None:
             sec_diag["guard_v6"] = result
         return result
+    candidates, skipped = build_guard_candidates(
+        sec_diag.get("tables", []), doc_id, code
+    )
+    result["candidates"] = [
+        {
+            "ref": c.ref, "end": c.end, "scope": c.scope,
+            "multiplier": c.multiplier, "book": c.book, "cost": c.cost,
+            "gross": c.gross, "evidence": c.evidence, "checked": c.checked,
+        }
+        for c in candidates
+    ]
+    result["skipped_candidates"] = skipped
+    if not candidates:
+        result["reason"] = "no_candidates"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
+    scopes = {c.scope for c in candidates}
+    if len(scopes) != 1 or "unknown" in scopes:
+        result["reason"] = "scope_unknown"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
+    doc = guard_v6.Doc(
+        doc_id=doc_id, end=end_iso, scope=scopes.pop(),
+        source="periodEnd", issuer=code,
+    )
+    result["available"] = True
+    result["doc"] = {"end": doc.end, "scope": doc.scope, "source": doc.source}
+    result["decision"] = guard_v6.decide(
+        doc, candidates, bs=None, complete=scan_complete
+    )
+    if sec_diag is not None:
+        sec_diag["guard_v6"] = result
+    return result
+
+
+def _guard_doc_end(searcher, doc_id):
+    """書類一覧から対象書類の生 periodEnd を ISO 日付で返す。
+
+    一意に定まらない場合や解釈できない場合は None（推測で補わない）。
+    """
+    try:
+        import guard_v6
+        df = getattr(searcher, "df_docs", None)
+        if df is None or getattr(df, "empty", True):
+            return None
+        rows = df[df["docID"] == doc_id]
+        if len(rows) != 1:
+            return None
+        return guard_v6.header_end(str(rows.iloc[0].get("periodEnd", "")))
+    except Exception:
+        return None
+
+
+def build_guard_candidates(tables, doc_id, code):
+    """候補表の記録から guard_v6.Candidate のリストを組み立てる。
+
+    根拠のある項目だけを使う（期間・スコープ・単位の原則は
+    run_guard_v6_comparison の docstring を参照）。開示小計のない表
+    （内訳行の合算で値が作られた表）は候補化せず skipped に記録する。
+    """
+    import guard_v6
     candidates = []
     skipped = []
-    for t in sec_diag.get("tables", []):
+    for t in tables:
         if t.get("stage") != "candidate_gain":
             continue
         ref = f"{t.get('file')}#table{t.get('table_index')}"
@@ -6315,38 +6388,71 @@ def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True
             issuer=code,
             doc_id=doc_id,
         ))
-    result["candidates"] = [
-        {
-            "ref": c.ref, "end": c.end, "scope": c.scope,
-            "multiplier": c.multiplier, "book": c.book, "cost": c.cost,
-            "gross": c.gross, "evidence": c.evidence, "checked": c.checked,
-        }
-        for c in candidates
-    ]
-    result["skipped_candidates"] = skipped
+    return candidates, skipped
+
+
+def apply_guard_selection(candidates, doc, fallback_yen):
+    """guard_v6 の判定で有価証券含み益の採用値を決める（最大値採用の置換）。
+
+    採用するのは次の場合だけ:
+    - decide() が candidate（B/S照合待ち）で、参照された候補の
+      円換算トリプルが一意に定まる → その含み益（円）
+    - decide() が not_found で、候補全てに日付の根拠があり当期分が
+      存在しないことが確定できる → 0
+    それ以外（review・error・候補なし等）は従来値を維持し、理由を
+    outcome["reason"] に記録する。
+    """
+    import guard_v6
+    outcome = {"source": "fallback", "yen": fallback_yen}
+    if doc is None:
+        outcome["reason"] = "period_unknown"
+        return outcome
     if not candidates:
-        result["reason"] = "no_candidates"
-        if sec_diag is not None:
-            sec_diag["guard_v6"] = result
-        return result
+        outcome["reason"] = "no_candidates"
+        return outcome
+    decision = guard_v6.decide(doc, candidates, bs=None, complete=True)
+    outcome["decision"] = decision
+    if decision["status"] == "candidate" and decision["refs"]:
+        triples = {
+            (c.book * c.multiplier, c.cost * c.multiplier,
+             c.gross * c.multiplier)
+            for c in candidates if c.ref in decision["refs"]
+        }
+        if len(triples) == 1:
+            outcome.update({"source": "guard_v6", "yen": triples.pop()[2]})
+        else:
+            outcome["reason"] = "conflicting_refs"
+        return outcome
+    if decision["status"] == "not_found":
+        if all(c.end for c in candidates):
+            outcome.update({"source": "guard_v6", "yen": 0})
+        else:
+            outcome["reason"] = "period_unproven"
+        return outcome
+    outcome["reason"] = f"decision_{decision['status']}"
+    return outcome
+
+
+def select_securities_value_with_end(end_iso, doc_id, code, tables,
+                                     fallback_yen):
+    """期間日が確定している場合の採用値決定（ウォーカー内から使う）。"""
+    import guard_v6
+    if not end_iso:
+        return {"source": "fallback", "yen": fallback_yen,
+                "reason": "period_unknown"}
+    candidates, _skipped = build_guard_candidates(tables, doc_id, code)
+    if not candidates:
+        return {"source": "fallback", "yen": fallback_yen,
+                "reason": "no_candidates"}
     scopes = {c.scope for c in candidates}
     if len(scopes) != 1 or "unknown" in scopes:
-        result["reason"] = "scope_unknown"
-        if sec_diag is not None:
-            sec_diag["guard_v6"] = result
-        return result
+        return {"source": "fallback", "yen": fallback_yen,
+                "reason": "scope_unknown"}
     doc = guard_v6.Doc(
         doc_id=doc_id, end=end_iso, scope=scopes.pop(),
         source="periodEnd", issuer=code,
     )
-    result["available"] = True
-    result["doc"] = {"end": doc.end, "scope": doc.scope, "source": doc.source}
-    result["decision"] = guard_v6.decide(
-        doc, candidates, bs=None, complete=scan_complete
-    )
-    if sec_diag is not None:
-        sec_diag["guard_v6"] = result
-    return result
+    return apply_guard_selection(candidates, doc, fallback_yen)
 
 def get_all_listed_codes():
     url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
@@ -6758,8 +6864,14 @@ def main():
                         if sec_diag is not None
                         else None
                     )
+                    sec_candidates_out = []
+                    sec_selection_out = {}
                     re_sec_data = analyze_real_estate_and_securities_html(
-                        re_doc_id, sec_diagnostics=sec_diag, zip_bytes=zip_bytes
+                        re_doc_id, sec_diagnostics=sec_diag, zip_bytes=zip_bytes,
+                        sec_candidates_out=sec_candidates_out,
+                        sec_selection_out=sec_selection_out,
+                        doc_end_iso=_guard_doc_end(searcher, re_doc_id),
+                        sec_issuer=code,
                     )
                     if sec_diag is not None:
                         debug_path = write_sec_diagnostics(
@@ -6825,6 +6937,7 @@ def main():
                                 "final_sec_profit_oku"
                             ),
                             "guard_v6": guard_res,
+                            "selection": sec_selection_out,
                         }
                         print(
                             "[GUARDV6-BEGIN] "
