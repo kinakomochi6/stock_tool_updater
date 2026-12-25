@@ -5354,8 +5354,12 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
 
     results = []
     if debug is not None:
+        grid = []
+        for tr in tbl.find_all("tr")[:14]:
+            grid.append([normalize_str(c.get_text())[:40]
+                         for c in tr.find_all(["td", "th"])])
         debug.append({"reason": "labels_found_checking_layout",
-                      "text": tbl_text[:300]})
+                      "text": tbl_text[:300], "grid": grid})
     # 様式B: 項目が列見出し（標準的な賃貸等不動産の注記様式）
     header_idx = None
     cols = {}
