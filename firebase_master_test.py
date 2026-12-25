@@ -4968,6 +4968,33 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
             "gain_oku": 0.0,
         })
 
+    # --- 文脈ゲート: その他有価証券の注記表だけを対象にする ---
+    # 有形固定資産・無形資産の増減表（スケジュール表）は「取得原価」「換算
+    # 差額」を含むため、構造チェックだけでは誤検出された（実測: 固定資産の
+    # 増減表を千円→百万円と誤認したケース、無形資産の増減表のケース）。
+    # 会社固有の分岐は置かず、注記の文脈だけで対象を確定する。
+    tbl_full_text = normalize_str(tbl_soup.get_text())
+    context_text = (prev_text or "") + tbl_full_text
+    reject_reason = None
+    if any(x in context_text for x in ["償却累計額", "減損損失累計額", "増減表"]):
+        reject_reason = "asset_schedule"
+    elif "売却したその他有価証券" in (prev_text or "") or "売却した有価証券" in (prev_text or ""):
+        reject_reason = "sold_securities"
+    elif not (
+        "その他有価証券" in context_text
+        or (
+            "有価証券" in context_text
+            and ("取得原価" in tbl_full_text or "取得価額" in tbl_full_text)
+            and "計上額" in tbl_full_text
+        )
+    ):
+        reject_reason = "no_securities_context"
+    if diagnostics is not None:
+        diagnostics["context_ok"] = reject_reason is None
+        diagnostics["reject_reason"] = reject_reason
+    if reject_reason is not None:
+        return 0
+
     try:
         dfs = pd.read_html(io.StringIO(str(tbl_soup)), header=None)
         if not dfs: return 0
@@ -5023,6 +5050,7 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
     if not is_valid_table and diff_col_idx <= 1: return 0
 
     found_values = []
+    subtotal_value = None
     in_exceed_section = False
 
     for r in range(rows):
@@ -5041,14 +5069,29 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
         if in_exceed_section:
             val = parse_securities_number(df.iloc[r, diff_col_idx])
             if val is not None and val > 0:
-                found_values.append(val)
+                if "小計" in row_label:
+                    # 開示された小計が正本。内訳行と同時には加算しない
+                    # （二重計上の防止）。複数ある場合は最初のものを採用する。
+                    if subtotal_value is None:
+                        subtotal_value = val
+                elif "うち" in row_label:
+                    # 「うち外国債券」等の内訳行は上位区分に含まれるため
+                    # 合算対象にしない。
+                    pass
+                else:
+                    found_values.append(val)
                 # 一度値が見つかったら、次の行が合計や「超えない」なら in_exceed_section を False にする
                 # ただし、3202のように1行しかない場合はそのまま終わる
-    
-    # 合計値が混ざっているのを防ぐため、resolve_sum_or_max で調整
-    gain_yen = resolve_sum_or_max(found_values) * unit
+
+    # 小計行があればそれを正とし、なければ内訳行の合算（合計混入は
+    # resolve_sum_or_max で調整）。
+    if subtotal_value is not None:
+        gain_yen = subtotal_value * unit
+    else:
+        gain_yen = resolve_sum_or_max(found_values) * unit
     if diagnostics is not None:
         diagnostics["found_values"] = found_values
+        diagnostics["subtotal_value"] = subtotal_value
         diagnostics["gain_oku"] = round(gain_yen / 100000000, 3)
     if gain_yen > MAX_SECURITIES_GAIN_YEN:
         return 0
@@ -5061,7 +5104,7 @@ def analyze_securities_table(tbl_soup, prev_text, diagnostics=None):
 # 全表解析をスキップして保存済みの値を再利用する。
 # 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
 # ==========================================
-RE_SEC_CACHE_VERSION = "guard-v3"
+RE_SEC_CACHE_VERSION = "guard-v4"
 RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
 RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
 RE_SEC_VALUE_FIELDS = (
@@ -5335,8 +5378,25 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
 
                         # 有価証券の解析
                         is_sec_target = False
-                        if "前連結" in prev_text or "前事業" in prev_text or "前期" in prev_text: pass
-                        elif "株主資本" in prev_text or "自己株式" in prev_text: pass
+                        sec_skip_reason = None
+                        if "前連結" in prev_text or "前事業" in prev_text or "前期" in prev_text:
+                            sec_skip_reason = "prior_period_context"
+                        elif "株主資本" in prev_text or "自己株式" in prev_text:
+                            sec_skip_reason = "equity_context"
+                        if sec_skip_reason:
+                            # 除外された有価証券らしい表は診断に残す
+                            # （本命の注記がなぜ外れたかを追えるようにする）
+                            if sec_diagnostics is not None and "有価証券" in tbl_text and ("取得原価" in tbl_text or "差額" in tbl_text):
+                                sec_diagnostics.setdefault("tables", []).append({
+                                    "skipped": True,
+                                    "skip_reason": sec_skip_reason,
+                                    "file": h_file,
+                                    "table_index": table_index,
+                                    "prev_text": prev_text[-500:],
+                                    "table_text": tbl_text[:600],
+                                    "selected": False,
+                                    "gain_oku": 0.0,
+                                })
                         else:
                             has_acq = any(x in tbl_text for x in ["取得原価", "取得価額", "取得", "擾"])
                             has_diff = any(x in tbl_text for x in ["差額", "評価差額", "評価益", "含み損益"])
