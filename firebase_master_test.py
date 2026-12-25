@@ -5546,11 +5546,22 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                                     stage = "candidate_gain"
                                 else:
                                     stage = "candidate_zero"
+                                # 期間見出しは切り捨て前の全文から拾う
+                                # （銀行など注記の前置きが長い様式では、
+                                # 記録用の末尾500字に日付が残らないため）
+                                period_heading = None
+                                heading_matches = re.findall(
+                                    r"(?:当連結会計年度|当事業年度)[(（][^)）]*[)）]",
+                                    prev_text + tbl_text,
+                                )
+                                if heading_matches:
+                                    period_heading = heading_matches[-1]
                                 table_sec_diag.update({
                                     "file": h_file,
                                     "table_index": table_index,
                                     "prev_text": prev_text[-500:],
                                     "table_text": tbl_text[:1500],
+                                    "local_period_heading": period_heading,
                                     "selected": selected,
                                     "stage": stage,
                                 })
@@ -6267,6 +6278,9 @@ def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True
         if t.get("period_restricted") and t.get("period_header_text"):
             cand_end = guard_v6.header_end(t["period_header_text"])
             evidence = "dated_group" if cand_end else "unknown"
+        if not cand_end and t.get("local_period_heading"):
+            cand_end = guard_v6.header_end(t["local_period_heading"])
+            evidence = "unique_local_date" if cand_end else "unknown"
         if not cand_end:
             found_ends = set()
             for m in re.finditer(

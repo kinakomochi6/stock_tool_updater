@@ -117,6 +117,24 @@ class TestGuardV6Comparison(unittest.TestCase):
         self.assertEqual(res["candidates"][0]["evidence"], "unique_local_date")
         self.assertEqual(res["decision"]["status"], "candidate")
 
+    def test_local_period_heading_from_full_prev_text(self):
+        # 前置きが長い様式: 日付は記録用テキストの範囲外にあるが、
+        # ウォーカーが全文から拾った見出しで期間が定まること
+        sec_diag = {"tables": [candidate_table(
+            period_restricted=False,
+            period_header_text=None,
+            table_text="種類連結貸借対照表計上額取得原価差額株式小計",
+            prev_text="有価証券関係",
+            local_period_heading="当連結会計年度(自2025年4月1日至2026年3月31日)",
+        )]}
+        res = m.run_guard_v6_comparison(
+            FakeSearcher("2026-03-31"), "DOC1", "6178", sec_diag
+        )
+        self.assertTrue(res["available"])
+        self.assertEqual(res["candidates"][0]["end"], "2026-03-31")
+        self.assertEqual(res["candidates"][0]["evidence"], "unique_local_date")
+        self.assertEqual(res["decision"]["status"], "candidate")
+
     def test_no_candidates_reason(self):
         res = m.run_guard_v6_comparison(
             FakeSearcher("2026-03-31"), "DOC1", "3402", {"tables": []}
