@@ -91,6 +91,36 @@ class TestCaptureRollforward(unittest.TestCase):
         self.assertEqual(rfs[0]["change"], -1500)
         self.assertEqual(rfs[0]["closing"], 48500)
 
+    def test_captures_two_category_blocks_summed(self):
+        # 三菱地所の実様式: 見出し行に期間列、カテゴリが2ブロック
+        # 連結されている表では、当期列の合計ロールフォワードを作る
+        html = """
+        <table>
+          <tr><th>(単位:百万円)</th></tr>
+          <tr><th></th><th>前連結会計年度(自2024年4月1日至2025年3月31日)</th>
+            <th>当連結会計年度(自2025年4月1日至2026年3月31日)</th></tr>
+          <tr><td>賃貸等不動産</td><td></td><td></td></tr>
+          <tr><td>期首残高</td><td>3,960,946</td><td>4,258,795</td></tr>
+          <tr><td>期中増減額</td><td>297,849</td><td>225,219</td></tr>
+          <tr><td>期末残高</td><td>4,258,795</td><td>4,484,015</td></tr>
+          <tr><td>期末時価</td><td>8,873,849</td><td>9,494,335</td></tr>
+          <tr><td>賃貸等不動産として使用される部分を含む不動産</td><td></td><td></td></tr>
+          <tr><td>期首残高</td><td>480,000</td><td>500,000</td></tr>
+          <tr><td>期中増減額</td><td>20,000</td><td>24,904</td></tr>
+          <tr><td>期末残高</td><td>500,000</td><td>524,904</td></tr>
+          <tr><td>期末時価</td><td>1,100,000</td><td>1,200,000</td></tr>
+        </table>
+        """
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        rfs = m.capture_re_rollforwards(tbl, text, "賃貸等不動産関係")
+        self.assertEqual(len(rfs), 1)
+        rf = rfs[0]
+        self.assertEqual(rf["blocks"], 2)
+        self.assertEqual(rf["opening"], 4258795 + 500000)
+        self.assertEqual(rf["change"], 225219 + 24904)
+        self.assertEqual(rf["closing"], 4484015 + 524904)
+
     def test_unit_required(self):
         html = ROLLFORWARD_HTML.replace("（百万円）", "")
         tbl = soup_of(html)

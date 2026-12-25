@@ -5397,11 +5397,12 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
                 "closing": as_int(cl), "multiplier": multiplier,
             })
             return results
-    # 様式A: 項目が行ラベル。値列が複数ある場合は、見出し行の
-    # 当期列だけを使う（前期列との取り違えを防ぐ）。当期列が
-    # 特定できない複数列の表は対象外（推測で列を選ばない）。
-    label_rows = {}
-    for cells in rows:
+    # 様式A: 項目が行ラベル。期間は列で、見出し行（最初のラベル行
+    # より前）の当期列だけを使う。1つの表に複数カテゴリのブロック
+    # がある場合（賃貸等不動産＋使用部分を含む不動産など）は、
+    # 抽出側が合算する前提に合わせて合計のロールフォワードを作る。
+    label_rows = []
+    for idx, cells in enumerate(rows):
         label = cells[0]
         key = None
         if "期首残高" in label:
@@ -5410,28 +5411,48 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
             key = "closing"
         elif "増減" in label:
             key = "change"
-        if key is None or key in label_rows:
-            continue
-        label_rows[key] = cells
-    if len(label_rows) == 3:
+        if key is not None:
+            label_rows.append((idx, key, cells))
+    if label_rows:
         target_col = None
-        for j, cell in enumerate(rows[0]):
-            if "当連結会計年度" in cell or "当事業年度" in cell:
-                target_col = j
+        for cells in rows[:label_rows[0][0]]:
+            for j, cell in enumerate(cells):
+                if "当連結会計年度" in cell or "当事業年度" in cell:
+                    target_col = j
+                    break
+            if target_col is not None:
                 break
-        if target_col is None and {len(c) for c in label_rows.values()} == {2}:
+        if target_col is None and all(len(c) == 2 for _, _, c in label_rows):
             target_col = 1
         if target_col is not None:
-            values = {}
-            for key, cells in label_rows.items():
-                if len(cells) <= target_col:
-                    break
+            blocks = []
+            block = {}
+            for _idx, key, cells in label_rows:
+                if key == "opening" and block:
+                    blocks.append(block)
+                    block = {}
+                if key in block or len(cells) <= target_col:
+                    continue
                 v = parse_securities_number(cells[target_col])
-                if v is None:
-                    break
-                values[key] = as_int(v)
-            if len(values) == 3:
-                results.append({**values, "multiplier": multiplier})
+                if v is not None:
+                    block[key] = as_int(v)
+                if len(block) == 3:
+                    blocks.append(block)
+                    block = {}
+            if block:
+                blocks.append(block)
+            complete = [
+                b for b in blocks
+                if all(k in b for k in ("opening", "change", "closing"))
+            ]
+            if complete:
+                total = {
+                    k: sum(b[k] for b in complete)
+                    for k in ("opening", "change", "closing")
+                }
+                total["multiplier"] = multiplier
+                total["blocks"] = len(complete)
+                results.append(total)
     return results
 
 
