@@ -5028,6 +5028,62 @@ def analyze_securities_table(tbl_soup, prev_text):
         return 0
     return gain_yen
 
+# ==========================================
+# 書類IDキャッシュ（不動産・有価証券の抽出結果の再利用）
+# 有価証券報告書は年1回しか変わらないため、前回処理した書類IDと
+# 抽出ロジックのバージョンが一致する場合は、ZIPのダウンロードと
+# 全表解析をスキップして保存済みの値を再利用する。
+# 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
+# ==========================================
+RE_SEC_CACHE_VERSION = "guard-v1"
+RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
+RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
+RE_SEC_VALUE_FIELDS = (
+    "不動産_簿価_億",
+    "不動産_時価_億",
+    "不動産_含み益_億",
+    "有価証券_含み益_億",
+    "不動産_検証状態",
+    "不動産_検証理由",
+    "不動産_取得分類",
+)
+
+
+def decide_re_sec_cache(existing, found_doc_id):
+    """保存済みドキュメントから再利用可否を判定する。
+
+    Returns ("reuse", {field: value}) or ("parse", None).
+    再利用の条件: 書類IDが一致し、抽出バージョンが一致し、
+    再利用に必要な値がすべて保存されていること。
+    """
+    if not existing or not found_doc_id:
+        return ("parse", None)
+    if existing.get(RE_SEC_VERSION_FIELD) != RE_SEC_CACHE_VERSION:
+        return ("parse", None)
+    if existing.get(RE_SEC_DOC_ID_FIELD) != found_doc_id:
+        return ("parse", None)
+    if any(field not in existing for field in RE_SEC_VALUE_FIELDS):
+        return ("parse", None)
+    cached = {field: existing[field] for field in RE_SEC_VALUE_FIELDS}
+    return ("reuse", cached)
+
+
+def fetch_existing_company(readable_ref, code):
+    """Firestoreから既存ドキュメントを読む（キャッシュ判定用）。
+
+    読めない場合は None を返し、呼び出し側は通常の抽出にフォールバックする。
+    """
+    if readable_ref is None:
+        return None
+    try:
+        snap = readable_ref.document(str(code)).get()
+        if snap is not None and getattr(snap, "exists", False):
+            return snap.to_dict() or {}
+    except Exception:
+        return None
+    return None
+
+
 # ★ 不動産と有価証券を両方取得するように拡張
 def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
@@ -5799,6 +5855,11 @@ def main():
     parser.add_argument("--debug-dir", type=str, default=".", help="Directory for --debug-bs output files")
     parser.add_argument("--dry-run", action="store_true", help="Run without writing results to Firestore")
     parser.add_argument(
+        "--no-re-cache",
+        action="store_true",
+        help="Ignore the stored document-ID cache and always re-extract real-estate/securities data",
+    )
+    parser.add_argument(
         "--bs-only",
         action="store_true",
         help="Skip market, real-estate, and securities data during B/S diagnostics",
@@ -5833,6 +5894,15 @@ def main():
     else:
         db = initialize_firebase()
         collection_ref = db.collection('companies')
+
+    # 書類IDキャッシュの判定には既存ドキュメントの読み取りが要る。
+    # ドライランでも認証情報があれば読み取り専用で接続する（書き込みはしない）。
+    readable_ref = collection_ref
+    if readable_ref is None:
+        try:
+            readable_ref = initialize_firebase().collection('companies')
+        except Exception:
+            readable_ref = None
 
     companies_list = get_all_listed_codes()
     
@@ -6114,8 +6184,23 @@ def main():
             # 不動産と有価証券データの取得
             re_doc_id = searcher.find_best_re_doc(code) if not args.bs_only else None
             if re_doc_id:
-                re_sec_data = analyze_real_estate_and_securities_html(re_doc_id)
+                re_sec_data = None
+                if not args.no_re_cache:
+                    existing_doc = fetch_existing_company(readable_ref, code)
+                    cache_action, cached_values = decide_re_sec_cache(
+                        existing_doc, re_doc_id
+                    )
+                    if cache_action == "reuse":
+                        re_sec_data = cached_values
+                        print(
+                            f" -> [隠し資産キャッシュ] 書類 {re_doc_id} は前回と同一のため"
+                            "抽出をスキップしました。"
+                        )
+                if re_sec_data is None:
+                    re_sec_data = analyze_real_estate_and_securities_html(re_doc_id)
                 combined_data.update(re_sec_data)
+                combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
+                combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
                 if re_sec_data["不動産_検証状態"] == "verified":
                     combined_data["不動産_取得書類"] = "有価証券報告書等より取得"
                 elif re_sec_data["不動産_検証状態"] in {"partial", "quarantined"}:
