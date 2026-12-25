@@ -5035,7 +5035,7 @@ def analyze_securities_table(tbl_soup, prev_text):
 # 全表解析をスキップして保存済みの値を再利用する。
 # 抽出ロジックを変更したら RE_SEC_CACHE_VERSION を上げること。
 # ==========================================
-RE_SEC_CACHE_VERSION = "guard-v2"
+RE_SEC_CACHE_VERSION = "guard-v3"
 RE_SEC_DOC_ID_FIELD = "隠し資産_書類ID"
 RE_SEC_VERSION_FIELD = "隠し資産_抽出バージョン"
 RE_SEC_VALUE_FIELDS = (
@@ -5095,13 +5095,22 @@ def gate_securities_gain(
         return {"status": "partial", "published_gain_oku": gain, "reasons": reasons}
     if securities_balance_oku is not None and gain <= securities_balance_oku:
         return {"status": "verified", "published_gain_oku": gain, "reasons": reasons}
+    if securities_balance_oku is None:
+        # 残高を分類から特定できない会社（銀行持株会社など）では、
+        # 総資産という確実な上限だけで判定し、それ以下は照合保留として公開する。
+        if gain > total_assets_oku:
+            reasons.append("総資産（約{:,.0f}億円）を超過".format(total_assets_oku))
+            return {
+                "status": "quarantined",
+                "published_gain_oku": 0.0,
+                "reasons": reasons,
+            }
+        reasons.append("有価証券残高を特定できないため照合保留")
+        return {"status": "partial", "published_gain_oku": gain, "reasons": reasons}
     if gain <= total_assets_oku:
-        if securities_balance_oku is None:
-            reasons.append("有価証券残高を特定できないため照合保留（総資産以下）")
-        else:
-            reasons.append(
-                "有価証券残高（約{:,.0f}億円）を超過".format(securities_balance_oku)
-            )
+        reasons.append(
+            "有価証券残高（約{:,.0f}億円）を超過".format(securities_balance_oku)
+        )
         return {"status": "quarantined", "published_gain_oku": 0.0, "reasons": reasons}
     reasons.append("総資産（約{:,.0f}億円）を超過".format(total_assets_oku))
     return {"status": "quarantined", "published_gain_oku": 0.0, "reasons": reasons}
@@ -5111,21 +5120,21 @@ def securities_balance_from_summary(summary):
     """B/S分析マップ（円）から有価証券残高の合計（億円）を返す。
 
     「有価証券」を名前に含む分類（投資有価証券・銀行業有価証券・
-    保険有価証券・流動有価証券など）を合算する。マップが無い場合は None。
+    保険有価証券・流動有価証券など）を合算する。マップが無い場合や、
+    正の残高を特定できない場合は「不明」として None を返す
+    （0とみなすと銀行持株会社などを誤って隔離してしまうため）。
     """
     if not summary:
         return None
     total_yen = 0.0
-    found = False
     for key, value in summary.items():
         if "有価証券" in str(key):
             try:
                 total_yen += float(value or 0)
-                found = True
             except (TypeError, ValueError):
                 continue
-    if not found:
-        return 0.0
+    if total_yen <= 0:
+        return None
     return total_yen / 100000000
 
 
