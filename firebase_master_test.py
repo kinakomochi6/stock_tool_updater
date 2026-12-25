@@ -4908,6 +4908,41 @@ def analyze_single_table(tbl_soup, prev_text, diagnostics=None):
         diagnostics["resolved_market"] = market
     return book, market
 
+# 有価証券含み益としてあり得る上限（円）。国内上場企業の投資有価証券残高を
+# 大きく上回る値は、セル内の複数数字の連結や単位誤判定による抽出ミスとみなす。
+MAX_SECURITIES_GAIN_YEN = 100_000_000_000_000  # 100兆円
+
+def parse_securities_number(text):
+    """有価証券テーブル専用の数値パース。
+
+    get_valid_number は数字と小数点以外を除去するため、日付や株数などが
+    連結したセル（例: "2024年3月31日" や注記付き文字列）を巨大な数値として
+    読み取り得る。ここでは数値らしくないセルと異常な桁数を棄却する。
+    """
+    if pd.isna(text) or text is None:
+        return None
+    blocks = re.split(r'[\n\s\u3000]+', str(text).strip())
+    for block in blocks:
+        normalized = unicodedata.normalize('NFKC', block).replace('△', '-').replace('▲', '-')
+        normalized = re.sub(r'※\d+', '', normalized)
+        normalized = re.sub(r'\(注\d*\)', '', normalized)
+        # 数字・カンマ・小数点・符号・括弧以外を含むブロックは数値セルではない
+        if not re.fullmatch(r'\(?-?[\d,]+(\.\d+)?\)?', normalized):
+            continue
+        digits = re.sub(r'\D', '', normalized)
+        if len(digits) > 15:
+            continue
+        try:
+            val = float(normalized.replace(',', '').strip('()'))
+        except ValueError:
+            continue
+        if normalized.startswith('('):
+            val = -abs(val)
+        if abs(val) < 10 and val.is_integer():
+            continue
+        return val
+    return None
+
 # ★【追加】有価証券の「取得原価を超えるもの」の差額を取得する関数
 def analyze_securities_table(tbl_soup, prev_text):
     unit = detect_unit(tbl_soup.get_text())
@@ -4927,7 +4962,7 @@ def analyze_securities_table(tbl_soup, prev_text):
     for r in range(rows):
         row_values = []
         for c in range(cols):
-            v = get_valid_number(df.iloc[r, c])
+            v = parse_securities_number(df.iloc[r, c])
             if v is not None: row_values.append((c, v))
         
         # 3つの値 A, B, C があり、 A - B = C が成り立つ組み合わせを探す
@@ -4936,7 +4971,8 @@ def analyze_securities_table(tbl_soup, prev_text):
                 for k in range(len(row_values)):
                     if i == j or j == k or i == k: continue
                     ci, vi = row_values[i]; cj, vj = row_values[j]; ck, vk = row_values[k]
-                    if vk > 0 and abs(vi - vj - vk) < 5:
+                    # 差額は貸借対照表計上額以下のはずで、取得原価は非負
+                    if vk > 0 and vj >= 0 and vk <= vi and abs(vi - vj - vk) <= max(5, abs(vi) * 0.001):
                         is_valid_table = True
                         diff_col_idx = ck
                         break
@@ -4948,14 +4984,14 @@ def analyze_securities_table(tbl_soup, prev_text):
         diff_col_idx = -1
         for c in range(cols):
             col_text = "".join([normalize_str(df.iloc[r, c]) for r in range(min(5, rows))])
-            if any(x in col_text for x in ["差額", "評価差額", "評価益", "含み損益", "z"]): 
+            if any(x in col_text for x in ["差額", "評価差額", "評価益", "含み損益"]): 
                 diff_col_idx = c
                 break
         if diff_col_idx == -1:
             for c in range(cols):
                 for r in range(min(10, rows)):
                     norm_val = normalize_str(df.iloc[r, c])
-                    if any(x in norm_val for x in ["差額", "評価差額", "評価益", "含み損益", "z"]):
+                    if any(x in norm_val for x in ["差額", "評価差額", "評価益", "含み損益"]):
                         diff_col_idx = c
                         break
                 if diff_col_idx != -1: break
@@ -4980,14 +5016,17 @@ def analyze_securities_table(tbl_soup, prev_text):
             in_exceed_section = True
 
         if in_exceed_section:
-            val = get_valid_number(df.iloc[r, diff_col_idx])
+            val = parse_securities_number(df.iloc[r, diff_col_idx])
             if val is not None and val > 0:
                 found_values.append(val)
                 # 一度値が見つかったら、次の行が合計や「超えない」なら in_exceed_section を False にする
                 # ただし、3202のように1行しかない場合はそのまま終わる
     
     # 合計値が混ざっているのを防ぐため、resolve_sum_or_max で調整
-    return resolve_sum_or_max(found_values) * unit
+    gain_yen = resolve_sum_or_max(found_values) * unit
+    if gain_yen > MAX_SECURITIES_GAIN_YEN:
+        return 0
+    return gain_yen
 
 # ★ 不動産と有価証券を両方取得するように拡張
 def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None):
@@ -5148,19 +5187,20 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
                         elif "株主資本" in prev_text or "自己株式" in prev_text: pass
                         else:
                             has_acq = any(x in tbl_text for x in ["取得原価", "取得価額", "取得", "擾"])
-                            has_diff = any(x in tbl_text for x in ["差額", "評価差額", "評価益", "含み損益", "z"])
-                            has_bs = any(x in tbl_text for x in ["貸借対照表", "計上額", "貸借対照表計上額", "v"])
+                            has_diff = any(x in tbl_text for x in ["差額", "評価差額", "評価益", "含み損益"])
+                            has_bs = any(x in tbl_text for x in ["貸借対照表", "計上額", "貸借対照表計上額"])
                             
                             if ("有価証券" in prev_text or "有価証券" in tbl_text) and (has_acq or has_diff):
                                 is_sec_target = True
-                            elif has_acq and has_diff and (has_bs or "v" in tbl_text):
+                            elif has_acq and has_diff and has_bs:
                                 is_sec_target = True
                             elif has_acq and has_diff:
                                 is_sec_target = True
                             
                         if is_sec_target:
                             sec_profit = analyze_securities_table(tbl, prev_text)
-                            if sec_profit > 0:
+                            # 後続テーブルの異常値で正常値を潰さないよう最大値を保持
+                            if sec_profit > final_res["Sec_Profit"]:
                                 final_res["Sec_Profit"] = sec_profit
     except Exception as exc:
         if real_estate_diagnostics is not None:
