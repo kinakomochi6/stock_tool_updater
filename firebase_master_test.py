@@ -6270,7 +6270,7 @@ def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True
         if not cand_end:
             found_ends = set()
             for m in re.finditer(
-                r"(?:当連結会計年度|当事業年度)（[^）]*）",
+                r"(?:当連結会計年度|当事業年度)[(（][^)）]*[)）]",
                 tbl_text + prev_text,
             ):
                 e = guard_v6.header_end(m.group(0))
@@ -6310,6 +6310,11 @@ def run_guard_v6_comparison(searcher, doc_id, code, sec_diag, scan_complete=True
         for c in candidates
     ]
     result["skipped_candidates"] = skipped
+    if not candidates:
+        result["reason"] = "no_candidates"
+        if sec_diag is not None:
+            sec_diag["guard_v6"] = result
+        return result
     scopes = {c.scope for c in candidates}
     if len(scopes) != 1 or "unknown" in scopes:
         result["reason"] = "scope_unknown"

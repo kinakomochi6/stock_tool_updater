@@ -97,6 +97,33 @@ class TestGuardV6Comparison(unittest.TestCase):
         self.assertFalse(res["candidates"][0]["checked"])
         self.assertEqual(res["decision"]["status"], "review")
 
+    def test_stacked_table_with_halfwidth_paren_caption(self):
+        # 縦並び様式: 表内見出しに半角括弧で当期日付がある場合に
+        # unique_local_date として取り出せること（実測の様式）
+        sec_diag = {"tables": [candidate_table(
+            period_restricted=False,
+            period_header_text=None,
+            table_text=(
+                "区分当連結会計年度(2026年3月31日)"
+                "連結貸借対照表計上額(百万円)取得原価(百万円)差額(百万円)"
+                "株式300,00069,067230,933小計300,00069,067230,933"
+            ),
+        )]}
+        res = m.run_guard_v6_comparison(
+            FakeSearcher("2026-03-31"), "DOC1", "9301", sec_diag
+        )
+        self.assertTrue(res["available"])
+        self.assertEqual(res["candidates"][0]["end"], "2026-03-31")
+        self.assertEqual(res["candidates"][0]["evidence"], "unique_local_date")
+        self.assertEqual(res["decision"]["status"], "candidate")
+
+    def test_no_candidates_reason(self):
+        res = m.run_guard_v6_comparison(
+            FakeSearcher("2026-03-31"), "DOC1", "3402", {"tables": []}
+        )
+        self.assertFalse(res["available"])
+        self.assertEqual(res["reason"], "no_candidates")
+
     def test_detail_sum_candidate_is_skipped(self):
         sec_diag = {"tables": [candidate_table(subtotal_value=None)]}
         res = m.run_guard_v6_comparison(
