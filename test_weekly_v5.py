@@ -24,7 +24,7 @@ class Weekly(unittest.TestCase):
         ns['registry_mod']=SimpleNamespace(REGISTRY_COLLECTION='private_registry')
         with self.assertRaisesRegex(RuntimeError,'registry read failed'):
             ns['_apply_delta_queue'](SimpleNamespace(dry_run=True),None,[],DB())
-    def test_missing_and_empty_registry(self):
+    def _delta_queue_namespace(self):
         import ast
         from pathlib import Path
         from types import SimpleNamespace as NS
@@ -35,6 +35,11 @@ class Weekly(unittest.TestCase):
                   registry_mod=NS(REGISTRY_COLLECTION='private_registry'),
                   initialize_firebase=lambda: None)
         exec(compile(ast.Module(body=[fn],type_ignores=[]),'test','exec'),ns)
+        return ns
+
+    def test_missing_and_empty_registry(self):
+        from types import SimpleNamespace as NS
+        ns = self._delta_queue_namespace()
         run = ns['_apply_delta_queue']
         args = NS(bs_only=True,dry_run=False,codes="X")
         searcher = NS(find_best_bs_doc=lambda _: (None,'',''))
@@ -53,3 +58,20 @@ class Weekly(unittest.TestCase):
                   initialize_firebase=lambda: db)
         args.codes='1234'
         self.assertEqual(run(args,searcher,['1234'],None),['1234'])
+
+    def test_incremental_selected_dry_run_allows_empty_registry(self):
+        import json
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+
+        db = Mock()
+        db.collection.return_value.stream.return_value = iter([])
+        ns = self._delta_queue_namespace()
+        ns.update(json=json, ANALYSIS_BS_VERSION='test', RE_SEC_CACHE_VERSION='test',
+                  initialize_firebase=lambda: db)
+        args = NS(incremental=True, dry_run=True, codes='1234,5678', bs_only=False)
+        searcher = NS(find_best_bs_doc=lambda _: (None, '', ''),
+                      find_best_re_doc=lambda _: None)
+        queued = ns['_apply_delta_queue'](args, searcher, args.codes.split(','), None)
+        db.collection.return_value.stream.assert_called_once_with()
+        self.assertEqual(queued, ['1234', '5678'])
