@@ -98,3 +98,231 @@ on:
         default: true
       financial_only:
         description: 'Update only market and financial data without EDINET'
+        required: false
+        type: boolean
+        default: false
+      full_financial_refresh:
+        description: 'Validate and refresh market data for every listed company'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  scrape:
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref_name == 'bs-repair') }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run scraper shard
+        env:
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+          ALLOW_FULL_FIRESTORE_WRITE: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ "${{ github.ref_name }}" = "bs-repair" ]; then
+            set +e
+            python firebase_master_test.py --total-shards 8 --shard-index ${{ matrix.shard }} --bs-only 2>&1 | tee repair.log
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -ne 0 ]; then
+              message=$(tail -n 12 repair.log | tr '\n' ' ' | sed 's/%/%25/g')
+              echo "::error title=B/S repair shard ${{ matrix.shard }} failed::$message"
+              exit "$status"
+            fi
+          else
+            python firebase_master_test.py --total-shards 8 --shard-index ${{ matrix.shard }}
+          fi
+
+  manual_guard:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.codes == '' && github.event.inputs.test_set == 'none' && github.event.inputs.full_financial_refresh != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop unsafe manual full update
+        run: |
+          echo "Manual full updates are disabled. Enter codes or choose a test_set."
+          exit 1
+
+  diagnose:
+    if: ${{ (github.event_name == 'push' && github.ref_name != 'bs-repair') || (github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh != 'true' && (github.event.inputs.codes != '' || github.event.inputs.test_set != 'none')) }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run B/S unit tests
+        run: python -m unittest test_bs_unit.py
+
+      - name: Run selected codes
+        env:
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TEST_SET="expansion-60"
+            if [ "${{ github.ref_name }}" = "bs-regression" ]; then
+              TEST_SET="regression-40"
+            elif [ "${{ github.ref_name }}" = "bs-breadth" ]; then
+              TEST_SET="breadth-100"
+            elif [ "${{ github.ref_name }}" = "bs-stress" ]; then
+              TEST_SET="stress-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-a" ]; then
+              TEST_SET="wave-a-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-b" ]; then
+              TEST_SET="wave-b-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-c" ]; then
+              TEST_SET="wave-c-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-d" ]; then
+              TEST_SET="wave-d-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-e" ]; then
+              TEST_SET="wave-e-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-f" ]; then
+              TEST_SET="wave-f-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-g" ]; then
+              TEST_SET="wave-g-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-h" ]; then
+              TEST_SET="wave-h-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-i" ]; then
+              TEST_SET="wave-i-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-j" ]; then
+              TEST_SET="wave-j-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-k" ]; then
+              TEST_SET="wave-k-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-l" ]; then
+              TEST_SET="wave-l-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-m" ]; then
+              TEST_SET="wave-m-100"
+            elif [ "${{ github.ref_name }}" = "bs-wave-n" ]; then
+              TEST_SET="wave-n-100"
+            fi
+            python firebase_master_test.py \
+              --test-set "$TEST_SET" \
+              --days-back 365 \
+              --debug-bs \
+              --debug-dir diagnostics \
+              --bs-only \
+              --dry-run
+            exit 0
+          fi
+
+          ARGS=(firebase_master_test.py --days-back "${{ github.event.inputs.days_back }}")
+          if [ -n "${{ github.event.inputs.codes }}" ]; then
+            ARGS+=(--codes "${{ github.event.inputs.codes }}")
+          fi
+          if [ "${{ github.event.inputs.test_set }}" != "none" ]; then
+            ARGS+=(--test-set "${{ github.event.inputs.test_set }}")
+          fi
+          if [ "${{ github.event.inputs.debug_bs }}" = "true" ]; then
+            ARGS+=(--debug-bs --debug-sec --debug-dir diagnostics)
+          fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "${{ github.event.inputs.bs_only }}" = "true" ]; then
+            ARGS+=(--bs-only)
+          fi
+          if [ "${{ github.event.inputs.financial_only }}" = "true" ]; then
+            ARGS+=(--financial-only)
+          fi
+          if [ "${{ github.event.inputs.shadow_delta }}" = "true" ]; then
+            ARGS+=(--shadow-delta --debug-dir diagnostics)
+          fi
+          printf 'python'
+          printf ' %q' "${ARGS[@]}"
+          printf '\n'
+          python "${ARGS[@]}"
+
+      - name: Build B/S diagnostics report
+        if: ${{ always() && (github.event_name == 'push' || github.event.inputs.debug_bs == 'true') }}
+        continue-on-error: true
+        run: |
+          python bs_diagnostics_report.py diagnostics \
+            --json-output reports/bs_diagnostics_summary.json \
+            --markdown-output reports/bs_diagnostics_summary.md
+          cat reports/bs_diagnostics_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload B/S diagnostics
+        if: ${{ always() && (github.event_name == 'push' || github.event.inputs.debug_bs == 'true') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bs-diagnostics
+          path: |
+            diagnostics/debug_bs_*.json
+            diagnostics/debug_sec_*.json
+            reports/bs_diagnostics_summary.json
+            reports/bs_diagnostics_summary.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload delta shadow days
+        if: ${{ always() && github.event.inputs.shadow_delta == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-days
+          path: diagnostics/delta_days/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  financial_refresh:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Refresh financial shard
+        env:
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+          ALLOW_FULL_FIRESTORE_WRITE: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python firebase_master_test.py \
+            --total-shards 8 \
+            --shard-index ${{ matrix.shard }} \
+            --financial-only
