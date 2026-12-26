@@ -48,3 +48,23 @@ class Planning(unittest.TestCase):
         self.assertEqual(evidence(live)['submitDateTime'],'2026-06-25T15:30:00')
         self.assertEqual(evidence(live)['correction'],'correction')
         self.assertEqual(evidence(dict(live,docTypeCode='120'))['correction'],'original')
+    def test_shadow_drift_is_fatal(self):
+        import ast
+        from pathlib import Path
+        from types import SimpleNamespace
+        import registry
+        tree = ast.parse(Path(__file__).with_name('firebase_master_test.py').read_text())
+        fn = next(n for n in tree.body if getattr(n,'name','')=='_record_company_registry')
+        ns = dict(datetime=dt, registry_mod=registry, ANALYSIS_BS_VERSION='test')
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),'test','exec'),ns)
+        plan = SimpleNamespace(bs_id='planned', note_id='note')
+        args = SimpleNamespace(v5_shadow=True, dry_run=True, v5_plans={'X':plan})
+        def record():
+            ns['_record_company_registry'](None,'run',1,args=args,code='X',searcher=None,
+                bs_doc_id='changed',bs_quality={},conclusive=False,document_status=None,
+                re_doc_id='note',combined_data={},write_done=False)
+        with self.assertRaisesRegex(ValueError, 'selection drift'):
+            record()
+        args.v5_plans.clear()
+        with self.assertRaisesRegex(ValueError, 'missing v5 plan'):
+            record()

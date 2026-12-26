@@ -6534,7 +6534,7 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
                              write_done, error=None, log_detail=False):
     """会社台帳へ1社分の選択・試行・適用・状態を記録する（差分化 PR-B）。
 
-    失敗しても例外を外に出さない。dry_run 時は書き込まず、
+    通常運用では失敗を隔離し、v5影照合では例外を伝える。dry_run 時は書き込まず、
     対象を絞った実行でのみ内容をログに出す。
     """
     try:
@@ -6567,6 +6567,8 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             ANALYSIS_BS_VERSION,
         )
         plan = getattr(args,"v5_plans",{}).get(code)
+        if getattr(args, "v5_shadow", False) and plan is None:
+            raise ValueError("missing v5 plan")
         if plan:
             if error is None and (bs_doc_id,re_doc_id)!=(plan.bs_id,plan.note_id):
                 raise ValueError("selection drift")
@@ -6663,6 +6665,8 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             transactional=getattr(firestore, "transactional", None),
         )
     except Exception as exc:
+        if getattr(args, "v5_shadow", False):
+            raise
         print(
             " -> [REGISTRY] 台帳記録に失敗しましたが処理は続行します: "
             f"{type(exc).__name__}: {exc}"
@@ -7855,6 +7859,8 @@ def main():
                 print(f" -> [隠し資産] 不動産含み益: {combined_data['不動産_含み益_億']}億円 / 有価証券含み益: {combined_data['有価証券_含み益_億']}億円")
             
         except Exception as e:
+            if getattr(args, "v5_shadow", False):
+                raise
             print(f" -> [エラー] {code} の処理中にエラーが発生しました: {e}")
             _record_company_registry(
                 registry_db, registry_run_id, registry_epoch,
