@@ -5328,10 +5328,16 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
     対応し、取り出せた表のリストを返す。
     """
     debug = getattr(capture_re_rollforwards, "_debug_sink", None)
-    if "期首残高" not in tbl_text or "期末残高" not in tbl_text:
+    if "期首残高" not in tbl_text or (
+        "期末残高" not in tbl_text and "末残高" not in tbl_text
+    ):
         if debug is not None and ("残高" in tbl_text or "時価" in tbl_text):
+            grid = []
+            for tr in tbl.find_all("tr")[:14]:
+                grid.append([normalize_str(c.get_text())[:40]
+                             for c in tr.find_all(["td", "th"])])
             debug.append({"reason": "no_opening_or_closing_label",
-                          "text": tbl_text[:300]})
+                          "text": tbl_text[:300], "grid": grid})
         return []
     if "増減" not in tbl_text:
         if debug is not None:
@@ -5368,7 +5374,7 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
         for j, cell in enumerate(cells):
             if "期首残高" in cell:
                 cols["opening"] = j
-            elif "期末残高" in cell:
+            elif "期末残高" in cell or "末残高" in cell:
                 cols["closing"] = j
             elif "増減" in cell:
                 cols["change"] = j
@@ -5392,8 +5398,17 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
             if "賃貸等不動産" in item[0] or "合計" in item[0]:
                 chosen = item
                 break
-        if chosen is None and len(data) == 1:
-            chosen = data[0]
+        if chosen is None:
+            # 期間が行になっている様式（三井不動産型）では当期行を選ぶ。
+            for item in data:
+                if "当連結" in item[0] or "当事業" in item[0]:
+                    chosen = item
+                    break
+        if chosen is None and data:
+            # カテゴリ行ラベルが無い表は期間行の表とみなし、最終行
+            # （当期）を採る。期末残高が採用簿価と一致するかは
+            # evaluate_re_rollforward 側で照合される。
+            chosen = data[-1]
         if chosen is not None:
             _label, o, c, cl = chosen
             results.append({
@@ -5411,7 +5426,7 @@ def capture_re_rollforwards(tbl, tbl_text, prev_text):
         for j, cell in enumerate(cells):
             if "期首残高" in cell:
                 found.append(("opening", j))
-            elif "期末残高" in cell:
+            elif "期末残高" in cell or "末残高" in cell:
                 found.append(("closing", j))
             elif "増減" in cell:
                 found.append(("change", j))

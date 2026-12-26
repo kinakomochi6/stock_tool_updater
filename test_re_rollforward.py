@@ -72,6 +72,29 @@ class TestCaptureRollforward(unittest.TestCase):
         self.assertEqual(rf["change"], 964)
         self.assertEqual(rf["closing"], 116268)
 
+    def test_captures_malei_zandaka_period_rows_layout(self):
+        # 三井不動産の実様式: 期末ではなく「連結会計年度末残高」が
+        # 列見出しで、期間が2行（前期・当期）並ぶ。当期行を取ること。
+        html = """
+        <table>
+          <tr><th>（単位：百万円）</th><th colspan="3">連結貸借対照表計上額</th>
+            <th>連結会計年度末の時価</th></tr>
+          <tr><th></th><th>連結会計年度期首残高</th><th>連結会計年度増減額</th>
+            <th>連結会計年度末残高</th><th></th></tr>
+          <tr><th></th><td>3,592,735</td><td>214,520</td>
+            <td>3,807,255</td><td>7,492,787</td></tr>
+          <tr><th></th><td>3,807,255</td><td>△77,714</td>
+            <td>3,729,540</td><td>7,714,645</td></tr>
+        </table>
+        """
+        tbl = soup_of(html)
+        text = m.normalize_str(tbl.get_text())
+        rfs = m.capture_re_rollforwards(tbl, text, "賃貸等不動産関係")
+        self.assertEqual(len(rfs), 1)
+        self.assertEqual(rfs[0]["opening"], 3807255)
+        self.assertEqual(rfs[0]["change"], -77714)
+        self.assertEqual(rfs[0]["closing"], 3729540)
+
     def test_captures_period_columns_layout(self):
         # 項目が行ラベル・期間が列（前期/当期の横並び）の様式では
         # 当期列だけを取ること
