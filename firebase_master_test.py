@@ -6278,7 +6278,10 @@ def select_validated_dividend_yield(info, price, eps, quote_yield_fetcher=None):
     return 0, "not_available", "not_available"
 
 
-def get_financial_data(code, include_history=True):
+def get_financial_data(code, include_history=True, *, evidence=None):
+    if evidence is not None:
+        evidence.clear()
+        evidence.update(ok=False, source="ticker", period=None)
     ticker, price = get_valid_ticker_and_price(code)
     fb = {}
     if not ticker or price == 0:
@@ -6395,6 +6398,7 @@ def get_financial_data(code, include_history=True):
 
             op_incomes, ord_incomes, net_incomes, buybacks, total_returns, per_history = [], [], [], [], [], []
             
+            observations = []
             for date in cols:
                 op = np.nan
                 for key in ['Operating Income', 'Operating Revenue']:
@@ -6425,7 +6429,7 @@ def get_financial_data(code, include_history=True):
                             per_history.append(hist_10y.loc[year_str]['Close'].mean() / year_eps)
                 except: pass
 
-                bb, dp = 0, 0
+                bb, dp = None, None
                 if not cashflow.empty and date in cashflow.columns:
                     for key in ['Repurchase Of Capital Stock', 'Common Stock Repurchased']:
                         if key in cashflow.index and pd.notna(cashflow.loc[key, date]):
@@ -6435,6 +6439,8 @@ def get_financial_data(code, include_history=True):
                         if key in cashflow.index and pd.notna(cashflow.loc[key, date]):
                             dp = abs(cashflow.loc[key, date])
                             break
+                observations.append(bb is not None and dp is not None)
+                bb, dp = bb or 0, dp or 0
                 buybacks.append(bb)
                 total_returns.append(bb + dp)
             
@@ -6456,7 +6462,26 @@ def get_financial_data(code, include_history=True):
             
             if op_incomes: data["4年最低営業利益_億"] = round(float(min(op_incomes)) / 100000000, 1)
             if ord_incomes: data["4年最低経常利益_億"] = round(float(min(ord_incomes)) / 100000000, 1)
-    except: pass
+            if evidence is not None:
+                periods = [x.date().isoformat() for x in cols]
+                checks = {
+                    "four_periods": len(set(periods)) == 4,
+                    "cashflow": all(observations),
+                    "income": len(net_incomes) == len(op_incomes) == len(ord_incomes) == 4,
+                    "per": len(per_history) == 4,
+                    "price": not hist_10y.empty and shares > 0 and avg_mc_4y > 0,
+                    "dividend": not divs.empty and len(yearly) == 11 and len(pct) == 10,
+                    "history_length": not hist_10y.empty and
+                        (hist_10y.index.max() - hist_10y.index.min()).days >= 3600,
+                    "returns": avg_tr > 0,
+                    "finite": all(np.isfinite(v) for k, v in data.items()
+                                  if k.startswith(("4年", "10年"))),
+                }
+                evidence.update(period=max(periods), periods=periods, ok=all(checks.values()),
+                                reasons=[k for k,v in checks.items() if not v])
+    except Exception:
+        if evidence is not None:
+            evidence.update(ok=False, reasons=["history_exception"])
     return data
 
 # ==========================================
@@ -7427,6 +7452,11 @@ def main():
             print("差分キューは空です。処理対象がないため終了します。")
             return
 
+    probe = None
+    if (args.dry_run and args.codes and requested_codes and args.test_set == "none"
+            and not args.bs_only and os.getenv("VL5_SEPARATE") == "1"):
+        from history_v5 import OwnershipProbe
+        probe = OwnershipProbe()
     financial_update_failures = []
     for i, code in enumerate(target_codes, 1):
         print(f"\n[{i}/{total_count}] {code} 処理中...")
@@ -7446,6 +7476,8 @@ def main():
                     "★市場区分": market,
                     "★業種": sector,
                 })
+                if probe is not None:
+                    probe.observe(dict(financial_data, データ最終更新日=True), None)
                 if args.dry_run:
                     print(
                         f" -> [DRY RUN] 配当利回り: {financial_data['配当利回り_pct']}% "
@@ -7506,6 +7538,7 @@ def main():
                 "unclassified_residuals_oku": {},
             }
             bs_validation_document = ""
+            meta = {}
             combined_data = {k: 0 for k in DISPLAY_ORDER}
             combined_data.update({
                 "★企業名": company_name,
@@ -7522,7 +7555,8 @@ def main():
                 fin_data = empty_financial_data()
             else:
                 try:
-                    fin_data = get_financial_data(code)
+                    fin_data = (get_financial_data(code, evidence=meta)
+                                if probe is not None else get_financial_data(code))
                 except Exception as e:
                     print(f" -> [警告] 株価・還元データの取得に失敗しました。B/S処理は続行します: {e}")
                     fin_data = empty_financial_data()
@@ -7826,6 +7860,14 @@ def main():
                     )
             if args.bs_only:
                 retain_only_bs_update_fields(combined_data)
+            if probe is not None:
+                preview = combined_data.copy()
+                preview["データ最終更新日"] = True
+                if bs_validation_conclusive:
+                    preview["B/S_検証日時"] = True
+                if bs_quality.get("publish_bs_values"):
+                    preview.update({BS_ACCEPTED_AT_FIELD: True, BS_ACCEPTED_DOCUMENT_FIELD: True})
+                probe.observe(preview, meta)
             registry_write_done = False
             if args.dry_run:
                 print(" -> [DRY RUN] Firestore保存をスキップしました。")
