@@ -25,6 +25,7 @@ import datetime
 import json
 import os
 import tempfile
+import unittest.mock
 
 import pandas as pd
 
@@ -104,6 +105,30 @@ class DeltaShadowTest(unittest.TestCase):
         self.assertFalse(result["all_match"])
         self.assertEqual(result["bs_mismatch"], ["1234"])
         self.assertEqual(result["re_mismatch"], ["1234"])
+
+
+class ResolveCaptureDirTest(unittest.TestCase):
+    def _args(self, shadow_delta=False):
+        return types.SimpleNamespace(
+            shadow_delta=shadow_delta, debug_dir="diag"
+        )
+
+    def test_flag_wins(self):
+        with unittest.mock.patch.dict(os.environ, {"DELTA_CAPTURE_DIR": "envdir"}):
+            self.assertEqual(
+                m.resolve_delta_capture_dir(self._args(True)),
+                os.path.join("diag", "delta_days"),
+            )
+
+    def test_env_used_without_flag(self):
+        with unittest.mock.patch.dict(os.environ, {"DELTA_CAPTURE_DIR": "envdir"}):
+            self.assertEqual(
+                m.resolve_delta_capture_dir(self._args(False)), "envdir"
+            )
+
+    def test_disabled_by_default(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(m.resolve_delta_capture_dir(self._args(False)), "")
 
 
 if __name__ == "__main__":

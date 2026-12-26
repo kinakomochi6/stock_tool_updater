@@ -1497,6 +1497,18 @@ def capture_delta_day(day, js):
         pass
 
 
+def resolve_delta_capture_dir(args):
+    """差分シャドーの保存先を決める。
+
+    --shadow-delta 指定時は debug_dir/delta_days、定期実行では
+    環境変数 DELTA_CAPTURE_DIR（ワークフローがシャード0にだけ設定）。
+    どちらでもなければ無効（空文字）。
+    """
+    if getattr(args, "shadow_delta", False):
+        return os.path.join(args.debug_dir, "delta_days")
+    return os.environ.get("DELTA_CAPTURE_DIR", "")
+
+
 class EdinetSearcher:
     def __init__(self, edinet_code_map=None):
         self.df_docs = pd.DataFrame()
@@ -6993,9 +7005,8 @@ def main():
             )
         ] + ["0000"] # 確実に365日スキャンさせるためのダミーコード
     
-    delta_capture_dir = ""
-    if getattr(args, "shadow_delta", False):
-        delta_capture_dir = os.path.join(args.debug_dir, "delta_days")
+    delta_capture_dir = resolve_delta_capture_dir(args)
+    if delta_capture_dir:
         os.environ["DELTA_CAPTURE_DIR"] = delta_capture_dir
 
     searcher = None
@@ -7047,10 +7058,17 @@ def main():
     else:
         print("※分散処理のため、各Shardごとに並行して処理が行われます。")
 
-    if getattr(args, "shadow_delta", False) and searcher is not None:
-        run_delta_shadow_comparison(
-            searcher, delta_capture_dir, target_codes
-        )
+    if delta_capture_dir and searcher is not None:
+        # シャドー比較は診断専用。失敗しても本処理は止めない。
+        try:
+            run_delta_shadow_comparison(
+                searcher, delta_capture_dir, target_codes
+            )
+        except Exception as exc:
+            print(
+                "[DELTA-SHADOW] 比較に失敗しましたが処理は続行します: "
+                f"{type(exc).__name__}: {exc}"
+            )
 
     financial_update_failures = []
     for i, code in enumerate(target_codes, 1):
