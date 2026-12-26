@@ -31,6 +31,11 @@ on:
     - cron: '17 15 * * *'
   workflow_dispatch:
     inputs:
+      v5_snapshot_run:
+        description: 'V5 shadow only: successful scheduled run ID (explicit codes + dry run + notes)'
+        type: string
+        required: false
+        default: ''
       no_re_cache:
         description: 'Force note extraction (selected dry runs only)'
         type: boolean
@@ -181,6 +186,9 @@ jobs:
           exit 1
 
   diagnose:
+    permissions:
+      contents: read
+      actions: read
     if: ${{ (github.event_name == 'push' && github.ref_name != 'bs-repair') || (github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh != 'true' && (github.event.inputs.codes != '' || github.event.inputs.test_set != 'none')) }}
     runs-on: ubuntu-latest
 
@@ -201,8 +209,28 @@ jobs:
       - name: Run B/S unit tests
         run: python -m unittest test_bs_unit.py
 
+      - name: Validate scheduled snapshot source
+        if: inputs.v5_snapshot_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.v5_snapshot_run }}
+          CODES: ${{ inputs.codes }}
+          SAFE: ${{ inputs.dry_run && !inputs.bs_only && !inputs.financial_only && !inputs.no_re_cache && !inputs.shadow_delta && inputs.test_set == 'none' }}
+        run: |
+          [[ "$SAFE" == true && -n "$CODES" && "$SOURCE" =~ ^[0-9]+$ ]] || exit 2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE" |
+            jq -e '.event=="schedule" and .head_branch=="main" and .conclusion=="success" and .path==".github/workflows/update_stock_data.yml"'
+      - name: Download scheduled snapshot
+        if: inputs.v5_snapshot_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: delta-days-scheduled
+          path: snapshot-v5
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.v5_snapshot_run }}
       - name: Run selected codes
         env:
+          V5_SOURCE: ${{ inputs.v5_snapshot_run }}
           INPUT_CODES: ${{ inputs.codes }}
           INPUT_DAYS: ${{ inputs.days_back }}
           NO_RE_CACHE: ${{ inputs.no_re_cache }}
@@ -289,7 +317,9 @@ jobs:
           if [ "${{ github.event.inputs.shadow_delta }}" = "true" ]; then
             ARGS+=(--shadow-delta --debug-dir diagnostics)
           fi
-          if [ "${{ github.event.inputs.incremental }}" = "true" ]; then
+          if [[ -n "$V5_SOURCE" ]]; then
+            ARGS+=(--v5-shadow --index-snapshot snapshot-v5 --incremental)
+          elif [ "${{ github.event.inputs.incremental }}" = "true" ]; then
             ARGS+=(--incremental)
           fi
           printf 'python'
@@ -329,7 +359,7 @@ jobs:
           retention-days: 30
 
   financial_refresh:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh == 'true' && !inputs.no_re_cache }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh == 'true' && !inputs.no_re_cache && !inputs.v5_snapshot_run }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

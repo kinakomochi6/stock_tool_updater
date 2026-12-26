@@ -1636,7 +1636,8 @@ class EdinetSearcher:
                 xbrl_flag = str(item.get('xbrlFlag', ''))
                 
                 all_docs.append({
-                    'date': target_date,
+                    'date': target_date, 'fileDate': target_date,
+                    **{k:item.get(k) for k in ('seqNumber','parentDocID','disclosureStatus','docInfoEditStatus','opeDateTime')},
                     'secCode': str(item.get('secCode', '')), 
                     'edinetCode': str(item.get('edinetCode', '')),
                     'filerName': item.get('filerName', ''),
@@ -1689,11 +1690,17 @@ class EdinetSearcher:
         """Return true only when the scanned date range has no retrieval gaps."""
         return bool(self.successful_fetch_dates) and not self.fetch_failures
 
+    def find_best_bs_row(self, code):
+        return self._bs_pick(code)[3]
+
     def find_best_bs_doc(self, code):
-        if self.df_docs.empty: return None, "リストが空です", ""
+        return self._bs_pick(code)[:3]
+
+    def _bs_pick(self, code):
+        if self.df_docs.empty: return None, "リストが空です", "", None
         candidates = self._exclude_withdrawn(self._candidates_for_code(code))
         
-        if candidates.empty: return None, "コード一致なし", ""
+        if candidates.empty: return None, "コード一致なし", "", None
 
         supported = candidates[
             candidates['docTypeCode'].isin(
@@ -1701,10 +1708,10 @@ class EdinetSearcher:
             )
         ].copy()
         if supported.empty:
-            return None, "決算書類なし", candidates.iloc[0]['filerName']
+            return None, "決算書類なし", candidates.iloc[0]['filerName'], None
         xbrl_candidates = supported[supported['xbrlFlag'] == '1'].copy()
         if xbrl_candidates.empty:
-            return None, "XBRLなし", supported.iloc[0]['filerName']
+            return None, "XBRLなし", supported.iloc[0]['filerName'], None
 
         xbrl_candidates['familyRank'] = xbrl_candidates['docTypeCode'].map(
             lambda value: 2 if value in PERIODIC_BS_DOC_TYPES else 1
@@ -1723,13 +1730,20 @@ class EdinetSearcher:
             ascending=[False, False, False, False, False, False],
         )
         best = xbrl_candidates.iloc[0]
-        return best['docID'], best['docDescription'], best['filerName']
+        return best['docID'], best['docDescription'], best['filerName'], best.to_dict()
 
     def find_best_re_doc(self, code):
         docs = self.find_re_docs(code, limit=1)
         return docs[0] if docs else None
 
+    def find_best_re_row(self, code):
+        rows = self._re_rows(code, 1)
+        return rows[0] if rows else None
+
     def find_re_docs(self, code, limit=2):
+        return [r['docID'] for r in self._re_rows(code, limit)]
+
+    def _re_rows(self, code, limit):
         if self.df_docs.empty: return []
         candidates = self._exclude_withdrawn(self._candidates_for_code(code))
         candidates = candidates[
@@ -1756,7 +1770,7 @@ class EdinetSearcher:
             candidates['docID'],
         )
         candidates = candidates.drop_duplicates('_periodKey', keep='first')
-        return candidates.head(max(1, int(limit)))['docID'].tolist()
+        return candidates.head(max(1, int(limit))).to_dict('records')
 
 # ==========================================
 # 3. 解析機能 (B/S)
@@ -6522,7 +6536,7 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
                              write_done, error=None, log_detail=False):
     """会社台帳へ1社分の選択・試行・適用・状態を記録する（差分化 PR-B）。
 
-    失敗しても例外を外に出さない。dry_run 時は書き込まず、
+    通常運用では失敗を隔離し、v5影照合では例外を伝える。dry_run 時は書き込まず、
     対象を絞った実行でのみ内容をログに出す。
     """
     try:
@@ -6554,6 +6568,13 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             code, registry_mod.bs_evidence(bs_doc_id, period_end),
             ANALYSIS_BS_VERSION,
         )
+        plan = getattr(args,"v5_plans",{}).get(code)
+        if getattr(args, "v5_shadow", False) and plan is None:
+            raise ValueError("missing v5 plan")
+        if plan:
+            if error is None and (bs_doc_id,re_doc_id)!=(plan.bs_id,plan.note_id):
+                raise ValueError("selection drift")
+            bs_sig = plan.bs
         if error is not None:
             bs_state = "error"
         elif bs_doc_id:
@@ -6593,6 +6614,7 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
                 code, registry_mod.note_evidence(re_doc_id),
                 RE_SEC_CACHE_VERSION,
             )
+            if plan: note_sig = plan.note
             if error is not None:
                 note_state = "error"
             else:
@@ -6645,6 +6667,8 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             transactional=getattr(firestore, "transactional", None),
         )
     except Exception as exc:
+        if getattr(args, "v5_shadow", False):
+            raise
         print(
             " -> [REGISTRY] 台帳記録に失敗しましたが処理は続行します: "
             f"{type(exc).__name__}: {exc}"
@@ -6692,6 +6716,7 @@ def build_searcher_from_snapshot(directory, edinet_code_map):
             f"スナップショットに検証できない日があります: {invalid_days}"
         )
     searcher = EdinetSearcher(edinet_code_map)
+    searcher.v5_days = days
     rows = list(delta.compatibility_rows(days, searcher))
     searcher.df_docs = pd.DataFrame(rows)
     searcher.successful_fetch_dates = [
@@ -6744,9 +6769,22 @@ def _apply_delta_queue(args, searcher, target_codes, registry_db):
             registry_docs = {}
     versions = {"bs": ANALYSIS_BS_VERSION, "note": RE_SEC_CACHE_VERSION}
     parts = ("bs",) if args.bs_only else ("bs", "note")
-    queue, deferred = delta_plan.compute_delta_queue(
-        target_codes, selections, registry_docs, versions, now, parts=parts
-    )
+    if getattr(args,"v5_shadow",False):
+        from plan_v5 import prepare
+        if not registry_docs: raise RuntimeError("registry unavailable")
+        args.v5_plans, queue, deferred = prepare(
+            searcher, target_codes, registry_docs, versions, now
+        )
+        print("[V5-SHADOW] " + json.dumps({
+            c: {"bs": plan.bs, "note": plan.note,
+                "bs_id": plan.bs_id, "note_id": plan.note_id,
+                "reuse_eligible": plan.reuse, "deferred": list(deferred.get(c, {}))}
+            for c, plan in args.v5_plans.items()
+        }, ensure_ascii=False))
+    else:
+        queue, deferred = delta_plan.compute_delta_queue(
+            target_codes, selections, registry_docs, versions, now, parts=parts
+        )
     queued = [c for c in target_codes if c in queue]
     print(
         "[DELTA-QUEUE] "
@@ -7220,7 +7258,11 @@ def main():
         default="",
         help="Directory of saved daily EDINET lists (YYYY-MM-DD.json) to select documents from instead of scanning EDINET",
     )
+    parser.add_argument("--v5-shadow",action="store_true")
     args = parser.parse_args()
+    if args.v5_shadow and not (args.dry_run and args.incremental and args.index_snapshot and
+                               parse_codes_arg(args.codes) and not args.bs_only and not args.financial_only):
+        raise ValueError("v5 requires selected dry snapshot")
 
     if args.bs_only and args.financial_only:
         raise ValueError("--bs-only と --financial-only は同時に指定できません。")
@@ -7603,12 +7645,13 @@ def main():
             re_doc_id = searcher.find_best_re_doc(code) if not args.bs_only else None
             if re_doc_id:
                 re_sec_data = None
-                if not args.no_re_cache:
+                plan = getattr(args,"v5_plans",{}).get(code)
+                if not args.no_re_cache and (plan is None or plan.reuse):
                     existing_doc = fetch_existing_company(readable_ref, code)
                     cache_action, cached_values = decide_re_sec_cache(
                         existing_doc, re_doc_id
                     )
-                    if cache_action == "reuse":
+                    if cache_action == "reuse" and (plan is None or (existing_doc or {}).get("有価証券_含み益_候補_億") is not None):
                         re_sec_data = cached_values
                         print(
                             f" -> [隠し資産キャッシュ] 書類 {re_doc_id} は前回と同一のため"
@@ -7828,6 +7871,8 @@ def main():
                 print(f" -> [隠し資産] 不動産含み益: {combined_data['不動産_含み益_億']}億円 / 有価証券含み益: {combined_data['有価証券_含み益_億']}億円")
             
         except Exception as e:
+            if getattr(args, "v5_shadow", False):
+                raise
             print(f" -> [エラー] {code} の処理中にエラーが発生しました: {e}")
             _record_company_registry(
                 registry_db, registry_run_id, registry_epoch,

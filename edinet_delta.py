@@ -82,7 +82,7 @@ def compatibility_rows(days,searcher):
     """Replay v5/v6 fetch_list row shape. Preserve file date even on operation rows."""
     for day in sorted(days,reverse=True):
         for r in days[day]:
-            yield dict(date=day,secCode=str(r.get('secCode','')),edinetCode=str(r.get('edinetCode','')),
+            yield dict(date=day,fileDate=day, seqNumber=r['seqNumber'], parentDocID=r.get('parentDocID'), disclosureStatus=r.get('disclosureStatus'), docInfoEditStatus=r.get('docInfoEditStatus'), opeDateTime=r.get('opeDateTime'), secCode=str(r.get('secCode','')),edinetCode=str(r.get('edinetCode','')),
                        filerName=r.get('filerName',''),docID=r['docID'],
                        docDescription=r.get('docDescription',''),docTypeCode=str(r.get('docTypeCode','')),
                        xbrlFlag=str(r.get('xbrlFlag','')),periodEnd=searcher._period_end_for_document(r),
