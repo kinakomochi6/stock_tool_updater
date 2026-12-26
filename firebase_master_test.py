@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlparse
 from bs_test_sets import BS_TEST_SETS, get_test_set_codes
 import registry as registry_mod
+import delta_plan
 from real_estate_extractor import (
     REAL_ESTATE_MARKERS,
     classify_real_estate_outcome,
@@ -5283,6 +5284,12 @@ def decide_re_sec_cache(existing, found_doc_id):
     if any(field not in existing for field in RE_SEC_VALUE_FIELDS):
         return ("parse", None)
     cached = {field: existing[field] for field in RE_SEC_VALUE_FIELDS}
+    # 保存されている有価証券_含み益_億 はゲート適用後の公開値であり、
+    # 隔離時は0になっている。B/Sだけが変わった場合の再検証では
+    # ゲート前の候補値が必要なので、候補が保存されていれば差し替える。
+    candidate = existing.get("有価証券_含み益_候補_億")
+    if candidate is not None:
+        cached["有価証券_含み益_億"] = candidate
     return ("reuse", cached)
 
 
@@ -6518,6 +6525,23 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
     """
     try:
         now = datetime.datetime.now(datetime.timezone.utc)
+        prev_doc = {}
+        if registry_db is not None:
+            try:
+                snap = registry_db.collection(
+                    registry_mod.REGISTRY_COLLECTION
+                ).document(str(code)).get()
+                prev_doc = snap.to_dict() or {}
+            except Exception:
+                prev_doc = {}
+
+        def _retry_fields(prev_part, state):
+            if state in ("verified", "confirmed_absent"):
+                return 0, None
+            attempts = int((prev_part or {}).get("attempts", 0)) + 1
+            delay = registry_mod.next_retry_delay(attempts)
+            return attempts, (now + delay if delay else None)
+
         period_end = ""
         if bs_doc_id and searcher is not None:
             try:
@@ -6525,7 +6549,8 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             except Exception:
                 period_end = ""
         bs_sig = registry_mod.bs_signature(
-            code, bs_doc_id, period_end, ANALYSIS_BS_VERSION
+            code, registry_mod.bs_evidence(bs_doc_id, period_end),
+            ANALYSIS_BS_VERSION,
         )
         if error is not None:
             bs_state = "error"
@@ -6536,32 +6561,61 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             )
         else:
             bs_state = document_status if conclusive else "source_incomplete"
+        if (
+            error is None and bs_doc_id is None and conclusive
+            and document_status
+        ):
+            # 書類が無いことが確定した場合は「確認済みの非該当」として
+            # 適用済みにする（毎晩の再確認を避ける）
+            bs_state = "confirmed_absent"
         bs_applied = bool(
             error is None and write_done and conclusive
-            and bs_quality.get("publish_bs_values", False)
+            and (
+                bs_quality.get("publish_bs_values", False)
+                or bs_state == "confirmed_absent"
+            )
+        )
+        bs_attempts, bs_retry_at = _retry_fields(
+            prev_doc.get("bs"), bs_state
         )
         bs_part = registry_mod.build_part(
             selected=bs_doc_id, signature=bs_sig, state=bs_state,
             applied=bs_applied, now=now, error=error,
+            attempts=bs_attempts, retry_at=bs_retry_at,
         )
         note_part = None
         note_sig = ""
         note_state = None
         if not args.bs_only:
             note_sig = registry_mod.note_signature(
-                code, re_doc_id, RE_SEC_CACHE_VERSION
+                code, registry_mod.note_evidence(re_doc_id),
+                RE_SEC_CACHE_VERSION,
             )
             if error is not None:
                 note_state = "error"
             else:
                 note_state = combined_data.get("不動産_検証状態") or "not_found"
+            if (
+                error is None and re_doc_id is None
+                and note_state == "not_found"
+                and searcher is not None
+                and searcher.can_conclude_document_missing()
+            ):
+                note_state = "confirmed_absent"
             note_applied = bool(
-                error is None and write_done and re_doc_id
-                and note_state == "verified"
+                error is None and write_done
+                and (
+                    (re_doc_id and note_state == "verified")
+                    or note_state == "confirmed_absent"
+                )
+            )
+            note_attempts, note_retry_at = _retry_fields(
+                prev_doc.get("note"), note_state
             )
             note_part = registry_mod.build_part(
                 selected=re_doc_id, signature=note_sig, state=note_state,
                 applied=note_applied, now=now, error=error,
+                attempts=note_attempts, retry_at=note_retry_at,
             )
         record = registry_mod.build_company_record(
             run_id=run_id, bs_part=bs_part, note_part=note_part,
@@ -6595,6 +6649,142 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
         )
 
 
+def _load_snapshot_days(directory):
+    """保存した日別一覧（YYYY-MM-DD.json）を読み、検証済みの行を返す。"""
+    import edinet_delta as delta
+
+    days = {}
+    invalid_days = []
+    if directory and os.path.isdir(directory):
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                day = datetime.date.fromisoformat(name[:-len(".json")])
+                with open(
+                    os.path.join(directory, name), encoding="utf-8"
+                ) as fh:
+                    raw = json.load(fh)
+                days[day] = delta.checked(day, raw)
+            except Exception:
+                invalid_days.append(name)
+    return days, invalid_days
+
+
+def build_searcher_from_snapshot(directory, edinet_code_map):
+    """保存済み一覧だけから EdinetSearcher を構築する（差分化 PR-C）。
+
+    一覧の取得（fetch_list）は行わない。スナップショットが無い・
+    空の場合は例外にし、大規模な実走査へは自動で切り替えない。
+    """
+    import edinet_delta as delta
+
+    days, invalid_days = _load_snapshot_days(directory)
+    if not days:
+        raise RuntimeError(
+            f"インデックススナップショットが空です: {directory}"
+            "（実走査への自動切替はしません）"
+        )
+    if invalid_days:
+        raise RuntimeError(
+            f"スナップショットに検証できない日があります: {invalid_days}"
+        )
+    searcher = EdinetSearcher(edinet_code_map)
+    rows = list(delta.compatibility_rows(days, searcher))
+    searcher.df_docs = pd.DataFrame(rows)
+    searcher.successful_fetch_dates = [
+        d.isoformat() for d in sorted(days)
+    ]
+    searcher.fetch_failures = []
+    return searcher
+
+
+def _apply_delta_queue(args, searcher, target_codes, registry_db):
+    """台帳と現在の選択から差分キューを作り、対象会社だけを返す（PR-C）。
+
+    台帳が読めない場合は全社を対象にする（安全側）。ただし判定自体が
+    失敗した場合は例外にして、全社実行へ落ちないようにする。
+    """
+    now = datetime.datetime.now(datetime.timezone.utc)
+    selections = {}
+    for code in target_codes:
+        bs_doc_id = searcher.find_best_bs_doc(code)[0]
+        period_end = ""
+        if bs_doc_id:
+            try:
+                period_end = lookup_doc_period_end(searcher, bs_doc_id) or ""
+            except Exception:
+                period_end = ""
+        selections[code] = {
+            "bs": delta_plan.bs_evidence(bs_doc_id, period_end),
+            "note": delta_plan.note_evidence(
+                None if args.bs_only else searcher.find_best_re_doc(code)
+            ),
+        }
+    registry_docs = {}
+    db_for_registry = registry_db
+    if db_for_registry is None:
+        try:
+            db_for_registry = initialize_firebase()
+        except Exception:
+            db_for_registry = None
+    if db_for_registry is not None:
+        try:
+            for snap in db_for_registry.collection(
+                registry_mod.REGISTRY_COLLECTION
+            ).stream():
+                registry_docs[snap.id] = snap.to_dict() or {}
+        except Exception as exc:
+            print(
+                "[DELTA-QUEUE] 台帳の読み取りに失敗したため全社を対象にします: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            registry_docs = {}
+    versions = {"bs": ANALYSIS_BS_VERSION, "note": RE_SEC_CACHE_VERSION}
+    parts = ("bs",) if args.bs_only else ("bs", "note")
+    queue, deferred = delta_plan.compute_delta_queue(
+        target_codes, selections, registry_docs, versions, now, parts=parts
+    )
+    queued = [c for c in target_codes if c in queue]
+    print(
+        "[DELTA-QUEUE] "
+        + json.dumps(
+            {"total": len(target_codes), "queued": len(queued),
+             "deferred": len(deferred),
+             "decisions": {c: queue[c] for c in queued[:200]},
+             "decisions_truncated": len(queued) > 200},
+            ensure_ascii=False, default=str,
+        )
+        + " [DELTA-QUEUE-END]"
+    )
+    # 対象外の会社は「選択を確認した」時刻だけ台帳へ残す（鮮度監視用）
+    if registry_db is not None:
+        try:
+            skipped = [c for c in target_codes if c not in queue]
+            batch = registry_db.batch()
+            pending = 0
+            for code in skipped:
+                ref = registry_db.collection(
+                    registry_mod.REGISTRY_COLLECTION
+                ).document(str(code))
+                touch = {p: {"lastCheckedAt": now} for p in parts}
+                touch["updatedAt"] = now
+                batch.set(ref, touch, merge=True)
+                pending += 1
+                if pending >= 400:
+                    batch.commit()
+                    batch = registry_db.batch()
+                    pending = 0
+            if pending:
+                batch.commit()
+        except Exception as exc:
+            print(
+                "[DELTA-QUEUE] 鮮度記録に失敗しましたが処理は続行します: "
+                f"{type(exc).__name__}: {exc}"
+            )
+    return queued
+
+
 def run_delta_shadow_comparison(live_searcher, capture_dir, codes):
     """保存した日別一覧から書類選択を再現し、実走査の選択と比較する。
 
@@ -6603,25 +6793,11 @@ def run_delta_shadow_comparison(live_searcher, capture_dir, codes):
     [DELTA-SHADOW-BEGIN]...[DELTA-SHADOW-END] でログに出す。
     本番の値には影響しない。
     """
-    import edinet_delta as delta
-
-    days = {}
-    invalid_days = []
-    if capture_dir and os.path.isdir(capture_dir):
-        for name in sorted(os.listdir(capture_dir)):
-            if not name.endswith(".json"):
-                continue
-            try:
-                day = datetime.date.fromisoformat(name[:-len(".json")])
-                with open(
-                    os.path.join(capture_dir, name), encoding="utf-8"
-                ) as fh:
-                    raw = json.load(fh)
-                days[day] = delta.checked(day, raw)
-            except Exception:
-                invalid_days.append(name)
+    days, invalid_days = _load_snapshot_days(capture_dir)
     shadow_searcher = EdinetSearcher({})
     if days:
+        import edinet_delta as delta
+
         rows = list(delta.compatibility_rows(days, shadow_searcher))
         shadow_searcher.df_docs = pd.DataFrame(rows)
     else:
@@ -7031,6 +7207,17 @@ def main():
         action="store_true",
         help="Save daily EDINET document lists and compare index-based document selection with the live scan (diagnostics only)",
     )
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Process only companies whose registry signature differs from the current selection (delta mode)",
+    )
+    parser.add_argument(
+        "--index-snapshot",
+        type=str,
+        default="",
+        help="Directory of saved daily EDINET lists (YYYY-MM-DD.json) to select documents from instead of scanning EDINET",
+    )
     args = parser.parse_args()
 
     if args.bs_only and args.financial_only:
@@ -7119,12 +7306,21 @@ def main():
 
     searcher = None
     if not args.financial_only:
-        searcher = EdinetSearcher(edinet_code_map)
-        searcher.fetch_list(
-            target_codes_for_scan,
-            days_back=args.days_back,
-            require_real_estate=not args.bs_only,
-        )
+        if args.index_snapshot:
+            searcher = build_searcher_from_snapshot(
+                args.index_snapshot, edinet_code_map
+            )
+            print(
+                f"インデックススナップショットから書類一覧を構築しました: "
+                f"{len(searcher.successful_fetch_dates)}日分"
+            )
+        else:
+            searcher = EdinetSearcher(edinet_code_map)
+            searcher.fetch_list(
+                target_codes_for_scan,
+                days_back=args.days_back,
+                require_real_estate=not args.bs_only,
+            )
     
     if not requested_codes and not args.financial_only:
         # EDINETで見つかった全証券コードを抽出
@@ -7177,6 +7373,18 @@ def main():
                 "[DELTA-SHADOW] 比較に失敗しましたが処理は続行します: "
                 f"{type(exc).__name__}: {exc}"
             )
+
+    if getattr(args, "incremental", False) and searcher is not None:
+        # 差分モード: 台帳と選択が一致する会社は処理しない。
+        # キューが空なら全社実行に落とさず、そのまま終了する。
+        target_codes = _apply_delta_queue(
+            args, searcher, target_codes, registry_db
+        )
+        total_count = len(target_codes)
+        print(f"\n差分モード: 処理対象は {total_count} 社です")
+        if total_count == 0:
+            print("差分キューは空です。処理対象がないため終了します。")
+            return
 
     financial_update_failures = []
     for i, code in enumerate(target_codes, 1):

@@ -16,25 +16,49 @@ STATE_COLLECTION = "private_state"
 STATE_DOC = "edinet"
 
 
-def bs_signature(code, doc_id, period_end, version, events=()):
-    """B/S 側の署名。選択書類・対象期間末・解析版・関連イベントで決まる。"""
-    evidence = {"doc": doc_id, "period_end": period_end or ""}
+def bs_evidence(doc_id, period_end):
+    """B/S の選択証拠。書類が無い場合は None（job() の入力と揃える）。"""
+    if not doc_id:
+        return None
+    return {"doc": doc_id, "period_end": period_end or ""}
+
+
+def note_evidence(doc_id):
+    """注記側の選択証拠。書類が無い場合は None。"""
+    if not doc_id:
+        return None
+    return {"doc": doc_id}
+
+
+def bs_signature(code, evidence, version, events=()):
+    """B/S 側の署名。選択証拠・解析版・関連イベントで決まる。"""
     return fingerprint(
         [code, "bs", evidence, version,
          sorted(fingerprint(e) for e in events)]
     )
 
 
-def note_signature(code, doc_id, version, events=()):
+def note_signature(code, evidence, version, events=()):
     """注記（不動産・有価証券）側の署名。"""
-    evidence = {"doc": doc_id}
     return fingerprint(
         [code, "note", evidence, version,
          sorted(fingerprint(e) for e in events)]
     )
 
 
-def build_part(*, selected, signature, state, applied, now, error=None):
+def next_retry_delay(attempts):
+    """未完了の再試行間隔。1回目は次回実行、以降は1日・3日・7日。"""
+    if attempts <= 1:
+        return None
+    if attempts == 2:
+        return dt.timedelta(days=1)
+    if attempts == 3:
+        return dt.timedelta(days=3)
+    return dt.timedelta(days=7)
+
+
+def build_part(*, selected, signature, state, applied, now, error=None,
+               attempts=None, retry_at=None):
     """台帳の片側（bs / note）の記録を作る。
 
     applied が真のときだけ「適用した署名」を含める。含めない場合は
@@ -51,6 +75,10 @@ def build_part(*, selected, signature, state, applied, now, error=None):
         part["appliedAt"] = now
     if error:
         part["lastError"] = str(error)[:300]
+    if attempts is not None:
+        part["attempts"] = attempts
+        # retry_at は None の場合もキーごと書く（前回の予約を消すため）
+        part["retry_at"] = retry_at
     return part
 
 
