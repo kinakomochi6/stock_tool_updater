@@ -47,3 +47,9 @@ class Weekly(unittest.TestCase):
         args.codes=''
         with self.assertRaisesRegex(RuntimeError,'empty registry'):
             run(args,searcher,['X'],db)
+        # The only empty-ledger exemption is a selected dry run.
+        import json
+        ns.update(json=json, ANALYSIS_BS_VERSION='test', RE_SEC_CACHE_VERSION='test',
+                  initialize_firebase=lambda: db)
+        args.codes='1234'
+        self.assertEqual(run(args,searcher,['1234'],None),['1234'])
