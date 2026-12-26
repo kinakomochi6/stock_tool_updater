@@ -26,3 +26,13 @@ class History(unittest.TestCase):
                 if name=='DISPLAY_ORDER':self.assertFalse(set(ast.literal_eval(n.value))-set(FIELDS['edinet']))
             if getattr(n,'name','')=='empty_financial_data':
                 self.assertEqual({x.value for x in n.body[0].value.keys},set(FIELDS['price']+FIELDS['history']))
+    def test_probe_only(self):
+        from history_v5 import OwnershipProbe
+        probe = OwnershipProbe()
+        data = {"new": 0, "株価": 1}
+        probe.observe(data, {"ok": False, "reasons": ["per"]})
+        report = probe.observe(data, {"ok": True})
+        self.assertEqual(report["unknown"], {"new": 2})
+        self.assertEqual(report["rate"], .5)
+        self.assertEqual(report["reasons"], {"per": 1})
+        self.assertEqual(data, {"new": 0, "株価": 1})

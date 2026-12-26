@@ -6448,17 +6448,24 @@ def get_financial_data(code, include_history=True, *, evidence=None):
             if ord_incomes: data["4年最低経常利益_億"] = round(float(min(ord_incomes)) / 100000000, 1)
             if evidence is not None:
                 periods = [x.date().isoformat() for x in cols]
-                evidence.update(period=max(periods), periods=periods,
-                    ok=bool(len(set(periods))==4 and all(observations)
-                    and len(net_incomes)==len(op_incomes)==len(ord_incomes)==4
-                    and len(per_history)==4 and not hist_10y.empty and shares>0
-                    and not divs.empty and len(yearly)==11 and len(pct)==10
-                    and (hist_10y.index.max()-hist_10y.index.min()).days>=3600
-                    and avg_tr>0 and avg_mc_4y>0
-                    and all(np.isfinite(v) for k, v in data.items()
-                            if k.startswith(("4年", "10年")))))
+                checks = {
+                    "four_periods": len(set(periods)) == 4,
+                    "cashflow": all(observations),
+                    "income": len(net_incomes) == len(op_incomes) == len(ord_incomes) == 4,
+                    "per": len(per_history) == 4,
+                    "price": not hist_10y.empty and shares > 0 and avg_mc_4y > 0,
+                    "dividend": not divs.empty and len(yearly) == 11 and len(pct) == 10,
+                    "history_length": not hist_10y.empty and
+                        (hist_10y.index.max() - hist_10y.index.min()).days >= 3600,
+                    "returns": avg_tr > 0,
+                    "finite": all(np.isfinite(v) for k, v in data.items()
+                                  if k.startswith(("4年", "10年"))),
+                }
+                evidence.update(period=max(periods), periods=periods, ok=all(checks.values()),
+                                reasons=[k for k,v in checks.items() if not v])
     except Exception:
-        if evidence is not None: evidence["ok"]=False
+        if evidence is not None:
+            evidence.update(ok=False, reasons=["history_exception"])
     return data
 
 # ==========================================
@@ -6535,7 +6542,7 @@ def lookup_doc_period_end(searcher, doc_id):
 def _record_company_registry(registry_db, run_id, epoch, *, args, code,
                              searcher, bs_doc_id, bs_quality, conclusive,
                              document_status, re_doc_id, combined_data,
-                             write_done, error=None, log_detail=False, history_info=None):
+                             write_done, error=None, log_detail=False):
     """会社台帳へ1社分の選択・試行・適用・状態を記録する（差分化 PR-B）。
 
     失敗しても例外を外に出さない。dry_run 時は書き込まず、
@@ -6638,12 +6645,10 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
         record = registry_mod.build_company_record(
             run_id=run_id, bs_part=bs_part, note_part=note_part,
             history_applied=bool(
-                error is None and write_done and not args.bs_only and (history_info or {}).get("ok",False)
+                error is None and write_done and not args.bs_only
             ),
             now=now,
         )
-        if "history" in record:
-            record["history"].update(period=history_info["period"],version="h1",source=history_info["source"])
         if args.dry_run or registry_db is None:
             if log_detail:
                 print(
@@ -7406,6 +7411,11 @@ def main():
             print("差分キューは空です。処理対象がないため終了します。")
             return
 
+    probe = None
+    if (args.dry_run and args.codes and requested_codes and args.test_set == "none"
+            and not args.bs_only and os.getenv("VL5_SEPARATE") == "1"):
+        from history_v5 import OwnershipProbe
+        probe = OwnershipProbe()
     financial_update_failures = []
     for i, code in enumerate(target_codes, 1):
         print(f"\n[{i}/{total_count}] {code} 処理中...")
@@ -7425,6 +7435,8 @@ def main():
                     "★市場区分": market,
                     "★業種": sector,
                 })
+                if probe is not None:
+                    probe.observe(dict(financial_data, データ最終更新日=True), None)
                 if args.dry_run:
                     print(
                         f" -> [DRY RUN] 配当利回り: {financial_data['配当利回り_pct']}% "
@@ -7432,8 +7444,7 @@ def main():
                         f"EPS: {financial_data['EPS']} ({financial_data['EPS_取得元']})"
                     )
                 else:
-                    from history_v5 import partition
-                    financial_data = partition(financial_data)["price"]
+                    financial_data["データ最終更新日"] = firestore.SERVER_TIMESTAMP
                     collection_ref.document(str(code)).set(financial_data, merge=True)
                     print(
                         f" -> [財務更新] 配当利回り: {financial_data['配当利回り_pct']}% "
@@ -7486,7 +7497,7 @@ def main():
                 "unclassified_residuals_oku": {},
             }
             bs_validation_document = ""
-            history_info = {}
+            meta = {}
             combined_data = {k: 0 for k in DISPLAY_ORDER}
             combined_data.update({
                 "★企業名": company_name,
@@ -7503,7 +7514,8 @@ def main():
                 fin_data = empty_financial_data()
             else:
                 try:
-                    fin_data = get_financial_data(code, evidence=history_info)
+                    fin_data = (get_financial_data(code, evidence=meta)
+                                if probe is not None else get_financial_data(code))
                 except Exception as e:
                     print(f" -> [警告] 株価・還元データの取得に失敗しました。B/S処理は続行します: {e}")
                     fin_data = empty_financial_data()
@@ -7796,19 +7808,14 @@ def main():
                     )
             if args.bs_only:
                 retain_only_bs_update_fields(combined_data)
-            from history_v5 import partition
-            patches = partition(combined_data)
-            if not history_info.get("ok"):
-                patches["history"] = {}
-            separate = os.getenv('VL5_SEPARATE')=='1' and args.dry_run
-            if separate:
-                patches['price'] = {}
-                patches['history'] = {}
-                print("[V5] history evidence", history_info)
-                history_info.clear()
-            write_data = {k:v for patch in patches.values() for k,v in patch.items()}
-            if separate:
-                print("[V5] fields", sorted(write_data))
+            if probe is not None:
+                preview = combined_data.copy()
+                preview["データ最終更新日"] = True
+                if bs_validation_conclusive:
+                    preview["B/S_検証日時"] = True
+                if bs_quality.get("publish_bs_values"):
+                    preview.update({BS_ACCEPTED_AT_FIELD: True, BS_ACCEPTED_DOCUMENT_FIELD: True})
+                probe.observe(preview, meta)
             registry_write_done = False
             if args.dry_run:
                 print(" -> [DRY RUN] Firestore保存をスキップしました。")
@@ -7816,12 +7823,12 @@ def main():
                 print(" -> [B/S保留] B/S専用更新の書き込みをスキップしました。")
             else:
                 add_firestore_update_timestamps(
-                    write_data,
+                    combined_data,
                     bs_quality.get("publish_bs_values", False),
                     record_bs_validation=bs_validation_conclusive,
                     record_data_update=not args.bs_only,
                 )
-                collection_ref.document(str(code)).set(write_data, merge=True)
+                collection_ref.document(str(code)).set(combined_data, merge=True)
                 registry_write_done = True
 
             _record_company_registry(
@@ -7831,12 +7838,12 @@ def main():
                 conclusive=bs_validation_conclusive,
                 document_status=locals().get("document_status"),
                 re_doc_id=re_doc_id, combined_data=combined_data,
-                write_done=registry_write_done, history_info=history_info,
+                write_done=registry_write_done,
                 log_detail=bool(requested_codes) or args.debug_bs,
             )
 
             if not args.bs_only:
-                print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data.get('4年平均自社株買い_億','未確定')}億円")
+                print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data['4年平均自社株買い_億']}億円")
             if bs_quality.get("publish_bs_values", False):
                 print(
                     f" -> [ B/S] 資産合計: {combined_data.get('★資産合計', 0)}億円 "

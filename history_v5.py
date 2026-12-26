@@ -38,3 +38,31 @@ def work(rows,now,fetch,commit,limit=700):
         else:
             commit(c,values,dict(attempted=sig,applied=sig,period=meta['period'],version='h1',
                                  source=meta['source'],appliedAt=now,attempts=0,retry_at=None,lastError=None))
+
+
+class OwnershipProbe:
+    """Log only cumulative counts from explicitly selected dry runs."""
+    def __init__(self):
+        from collections import Counter
+        self.reasons = Counter()
+        self.unknown = Counter()
+        self.rows = self.checked = self.passed = 0
+
+    def observe(self, data, meta):
+        self.rows += 1
+        self.unknown.update(set(data) - ALL)
+        # Unknown keys must not abort the diagnostic or mutate the original.
+        patches = partition({k: v for k, v in data.items() if k in ALL})
+        if meta is not None:
+            self.checked += 1
+            if meta.get("ok"):
+                self.passed += 1
+            else:
+                self.reasons.update(meta.get("reasons") or ["no_history"])
+        report = dict(rows=self.rows, unknown=dict(self.unknown),
+                      counts={k: len(v) for k, v in patches.items()},
+                      checked=self.checked, passed=self.passed,
+                      rate=self.passed/self.checked if self.checked else None,
+                      reasons=dict(self.reasons))
+        print("[V5-OWNERS]", json.dumps(report, ensure_ascii=False))
+        return report
