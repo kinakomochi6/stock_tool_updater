@@ -86,6 +86,11 @@ on:
         required: false
         type: boolean
         default: false
+      incremental:
+        description: 'Process only companies whose registry signature changed'
+        required: false
+        type: boolean
+        default: false
       dry_run:
         description: 'Skip Firestore writes'
         required: false
@@ -266,6 +271,9 @@ jobs:
           fi
           if [ "${{ github.event.inputs.shadow_delta }}" = "true" ]; then
             ARGS+=(--shadow-delta --debug-dir diagnostics)
+          fi
+          if [ "${{ github.event.inputs.incremental }}" = "true" ]; then
+            ARGS+=(--incremental)
           fi
           printf 'python'
           printf ' %q' "${ARGS[@]}"

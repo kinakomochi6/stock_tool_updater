@@ -107,6 +107,30 @@ class DeltaShadowTest(unittest.TestCase):
         self.assertEqual(result["re_mismatch"], ["1234"])
 
 
+class SnapshotBuilderTest(unittest.TestCase):
+    def test_build_searcher_from_snapshot(self):
+        rows1 = [raw_row(1, "A1", "120", "2026-03-31", "2026-06-02 09:00")]
+        rows2 = [raw_row(1, "B1", "130", "2026-09-30", "2026-10-02 09:00")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for day, rows in ((DAY1, rows1), (DAY2, rows2)):
+                with open(
+                    os.path.join(tmp, f"{day.isoformat()}.json"),
+                    "w", encoding="utf-8",
+                ) as fh:
+                    json.dump(payload(day, rows), fh, ensure_ascii=False)
+            searcher = m.build_searcher_from_snapshot(tmp, {})
+            self.assertEqual(searcher.find_best_bs_doc("1234")[0], "B1")
+            self.assertEqual(
+                searcher.successful_fetch_dates,
+                [DAY1.isoformat(), DAY2.isoformat()],
+            )
+
+    def test_snapshot_builder_rejects_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                m.build_searcher_from_snapshot(tmp, {})
+
+
 class ResolveCaptureDirTest(unittest.TestCase):
     def _args(self, shadow_delta=False):
         return types.SimpleNamespace(

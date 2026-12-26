@@ -45,6 +45,21 @@ class DecideReSecCacheTests(unittest.TestCase):
         self.assertEqual(cached["有価証券_含み益_億"], 42.0)
         self.assertEqual(cached["不動産_含み益_億"], 150.0)
 
+    def test_reuse_restores_pre_gate_candidate(self):
+        # 隔離で公開値が0になった会社でも、再利用時はゲート前の
+        # 候補値を返す（B/Sのみ変更時の再検証で候補が要るため）
+        existing = make_existing(
+            **{"有価証券_含み益_億": 0, "有価証券_含み益_候補_億": 42.0}
+        )
+        action, cached = m.decide_re_sec_cache(existing, "S100DOC1")
+        self.assertEqual(action, "reuse")
+        self.assertEqual(cached["有価証券_含み益_億"], 42.0)
+
+    def test_reuse_without_candidate_keeps_stored_value(self):
+        action, cached = m.decide_re_sec_cache(make_existing(), "S100DOC1")
+        self.assertEqual(action, "reuse")
+        self.assertEqual(cached["有価証券_含み益_億"], 42.0)
+
     def test_parse_when_no_existing_document(self):
         action, cached = m.decide_re_sec_cache(None, "S100DOC1")
         self.assertEqual(action, "parse")

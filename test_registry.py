@@ -1,4 +1,5 @@
 """会社台帳（registry.py）のテスト。Firestore はフェイクで置き換える。"""
+import datetime as dt
 import unittest
 
 import registry as reg
@@ -64,7 +65,7 @@ class FakeDb:
 
 def make_record(bs_state="verified", bs_applied=True):
     bs = reg.build_part(
-        selected="DOC1", signature=reg.bs_signature("1234", "DOC1", "2026-03-31", "1.0"),
+        selected="DOC1", signature=reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-03-31"), "1.0"),
         state=bs_state, applied=bs_applied, now=NOW,
     )
     return reg.build_company_record(run_id="r", bs_part=bs, now=NOW)
@@ -72,19 +73,19 @@ def make_record(bs_state="verified", bs_applied=True):
 
 class SignatureTest(unittest.TestCase):
     def test_bs_signature_inputs(self):
-        base = reg.bs_signature("1234", "DOC1", "2026-03-31", "1.0")
-        self.assertEqual(base, reg.bs_signature("1234", "DOC1", "2026-03-31", "1.0"))
-        self.assertNotEqual(base, reg.bs_signature("1234", "DOC2", "2026-03-31", "1.0"))
-        self.assertNotEqual(base, reg.bs_signature("1234", "DOC1", "2026-09-30", "1.0"))
-        self.assertNotEqual(base, reg.bs_signature("1234", "DOC1", "2026-03-31", "2.0"))
+        base = reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-03-31"), "1.0")
+        self.assertEqual(base, reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-03-31"), "1.0"))
+        self.assertNotEqual(base, reg.bs_signature("1234", reg.bs_evidence("DOC2", "2026-03-31"), "1.0"))
+        self.assertNotEqual(base, reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-09-30"), "1.0"))
+        self.assertNotEqual(base, reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-03-31"), "2.0"))
         self.assertNotEqual(
-            base, reg.bs_signature("1234", "DOC1", "2026-03-31", "1.0", events=[{"x": 1}])
+            base, reg.bs_signature("1234", reg.bs_evidence("DOC1", "2026-03-31"), "1.0", events=[{"x": 1}])
         )
 
     def test_note_signature_inputs(self):
-        base = reg.note_signature("1234", "DOC1", "guard-v6")
-        self.assertNotEqual(base, reg.note_signature("1234", "DOC2", "guard-v6"))
-        self.assertNotEqual(base, reg.note_signature("1234", "DOC1", "guard-v7"))
+        base = reg.note_signature("1234", reg.note_evidence("DOC1"), "guard-v6")
+        self.assertNotEqual(base, reg.note_signature("1234", reg.note_evidence("DOC2"), "guard-v6"))
+        self.assertNotEqual(base, reg.note_signature("1234", reg.note_evidence("DOC1"), "guard-v7"))
 
     def test_build_part_applied_omitted(self):
         part = reg.build_part(
@@ -97,6 +98,22 @@ class SignatureTest(unittest.TestCase):
             applied=True, now=NOW,
         )
         self.assertEqual(part2["applied"], "s")
+
+    def test_retry_backoff(self):
+        self.assertIsNone(reg.next_retry_delay(1))
+        self.assertEqual(reg.next_retry_delay(2), dt.timedelta(days=1))
+        self.assertEqual(reg.next_retry_delay(3), dt.timedelta(days=3))
+        self.assertEqual(reg.next_retry_delay(4), dt.timedelta(days=7))
+        self.assertEqual(reg.next_retry_delay(9), dt.timedelta(days=7))
+
+    def test_build_part_attempts_and_retry_clearing(self):
+        part = reg.build_part(
+            selected="D", signature="s", state="verified",
+            applied=True, now=NOW, attempts=0, retry_at=None,
+        )
+        self.assertEqual(part["attempts"], 0)
+        self.assertIn("retry_at", part)
+        self.assertIsNone(part["retry_at"])
 
     def test_history_flag(self):
         record = reg.build_company_record(
@@ -134,7 +151,7 @@ class RecordCompanyTest(unittest.TestCase):
         )
         note = reg.build_part(
             selected="DOC9",
-            signature=reg.note_signature("1234", "DOC9", "guard-v6"),
+            signature=reg.note_signature("1234", reg.note_evidence("DOC9"), "guard-v6"),
             state="verified", applied=True, now=NOW,
         )
         record2 = reg.build_company_record(run_id="r", note_part=note, now=NOW)
