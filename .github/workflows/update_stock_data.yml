@@ -81,6 +81,11 @@ on:
         required: false
         type: boolean
         default: false
+      shadow_delta:
+        description: 'Save daily EDINET lists and shadow-compare index-based document selection'
+        required: false
+        type: boolean
+        default: false
       dry_run:
         description: 'Skip Firestore writes'
         required: false
@@ -238,7 +243,7 @@ jobs:
             ARGS+=(--test-set "${{ github.event.inputs.test_set }}")
           fi
           if [ "${{ github.event.inputs.debug_bs }}" = "true" ]; then
-            ARGS+=(--debug-bs --debug-dir diagnostics)
+            ARGS+=(--debug-bs --debug-sec --debug-dir diagnostics)
           fi
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS+=(--dry-run)
@@ -248,6 +253,9 @@ jobs:
           fi
           if [ "${{ github.event.inputs.financial_only }}" = "true" ]; then
             ARGS+=(--financial-only)
+          fi
+          if [ "${{ github.event.inputs.shadow_delta }}" = "true" ]; then
+            ARGS+=(--shadow-delta --debug-dir diagnostics)
           fi
           printf 'python'
           printf ' %q' "${ARGS[@]}"
@@ -270,8 +278,18 @@ jobs:
           name: bs-diagnostics
           path: |
             diagnostics/debug_bs_*.json
+            diagnostics/debug_sec_*.json
             reports/bs_diagnostics_summary.json
             reports/bs_diagnostics_summary.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload delta shadow days
+        if: ${{ always() && github.event.inputs.shadow_delta == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-days
+          path: diagnostics/delta_days/*.json
           if-no-files-found: ignore
           retention-days: 30
 

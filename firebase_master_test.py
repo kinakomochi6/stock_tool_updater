@@ -1439,6 +1439,64 @@ def classify_missing_bs_document(market, description):
     return "document_not_found", ""
 
 
+def fetch_edinet_day_json(date_str):
+    """1日分の書類一覧（documents.json type=2）を取得する。
+
+    成功時は (レスポンス dict, "")、失敗時は (None, エラー文字列) を
+    返す。results を欠く応答は失敗として扱う（失敗の記録と後続の
+    判断は呼び出し側に委ねる）。
+    """
+    url = f"{EDINET_API_BASE_URL}/documents.json"
+    params = {"date": date_str, "type": 2, "Subscription-Key": EDINET_API_KEY}
+    last_error = ""
+    for attempt in range(1, 4):
+        try:
+            res = requests.get(url, params=params, timeout=10)
+            if res.status_code != 200:
+                raise RuntimeError(f"HTTP {res.status_code}")
+            try:
+                js = res.json()
+            except ValueError as exc:
+                content_type = str(res.headers.get("Content-Type", ""))
+                body_preview = str(getattr(res, "text", ""))[:120].replace("\n", " ")
+                raise RuntimeError(
+                    "JSON解析失敗 "
+                    f"(Content-Type={content_type or '不明'}, body={body_preview!r})"
+                ) from exc
+            if "results" not in js:
+                api_status = js.get("StatusCode", "不明")
+                api_message = str(js.get("message", ""))[:120]
+                raise RuntimeError(
+                    "results field is missing "
+                    f"(StatusCode={api_status}, message={api_message!r})"
+                )
+            return js, ""
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < 3:
+                time.sleep(attempt)
+    return None, last_error
+
+
+def capture_delta_day(day, js):
+    """差分化のシャドー実行用に、取得した日別一覧をそのまま保存する。
+
+    環境変数 DELTA_CAPTURE_DIR が設定されている場合だけ書き出す。
+    本番処理には影響しない（失敗しても例外を外に出さない）。
+    """
+    directory = os.environ.get("DELTA_CAPTURE_DIR", "")
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"{day.isoformat()}.json")
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(js, fh, ensure_ascii=False)
+    except Exception:
+        pass
+
+
 class EdinetSearcher:
     def __init__(self, edinet_code_map=None):
         self.df_docs = pd.DataFrame()
@@ -1532,37 +1590,11 @@ class EdinetSearcher:
             if i % 10 == 0: 
                 print(f"  チェック中: {target_date} ... (残り B/S:{len(needs_bs)}社, 不動産:{len(needs_re)}社)", end="")
 
-            url = f"{EDINET_API_BASE_URL}/documents.json"
-            params = {"date": target_date.strftime('%Y-%m-%d'), "type": 2, "Subscription-Key": EDINET_API_KEY}
-            
-            js = None
-            last_error = ""
-            for attempt in range(1, 4):
-                try:
-                    res = requests.get(url, params=params, timeout=10)
-                    if res.status_code != 200:
-                        raise RuntimeError(f"HTTP {res.status_code}")
-                    try:
-                        js = res.json()
-                    except ValueError as exc:
-                        content_type = str(res.headers.get("Content-Type", ""))
-                        body_preview = str(getattr(res, "text", ""))[:120].replace("\n", " ")
-                        raise RuntimeError(
-                            "JSON解析失敗 "
-                            f"(Content-Type={content_type or '不明'}, body={body_preview!r})"
-                        ) from exc
-                    if "results" not in js:
-                        api_status = js.get("StatusCode", "不明")
-                        api_message = str(js.get("message", ""))[:120]
-                        raise RuntimeError(
-                            "results field is missing "
-                            f"(StatusCode={api_status}, message={api_message!r})"
-                        )
-                    break
-                except Exception as exc:
-                    last_error = f"{type(exc).__name__}: {exc}"
-                    if attempt < 3:
-                        time.sleep(attempt)
+            js, last_error = fetch_edinet_day_json(
+                target_date.strftime('%Y-%m-%d')
+            )
+            if js is not None:
+                capture_delta_day(target_date, js)
 
             if js is None:
                 failure = {
@@ -6205,6 +6237,67 @@ def lookup_doc_period_end(searcher, doc_id):
         return None
 
 
+def run_delta_shadow_comparison(live_searcher, capture_dir, codes):
+    """保存した日別一覧から書類選択を再現し、実走査の選択と比較する。
+
+    差分化（edinet_delta）のシャドー実行。選択は既存の
+    find_best_bs_doc / find_best_re_doc をそのまま使い、結果は
+    [DELTA-SHADOW-BEGIN]...[DELTA-SHADOW-END] でログに出す。
+    本番の値には影響しない。
+    """
+    import edinet_delta as delta
+
+    days = {}
+    invalid_days = []
+    if capture_dir and os.path.isdir(capture_dir):
+        for name in sorted(os.listdir(capture_dir)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                day = datetime.date.fromisoformat(name[:-len(".json")])
+                with open(
+                    os.path.join(capture_dir, name), encoding="utf-8"
+                ) as fh:
+                    raw = json.load(fh)
+                days[day] = delta.checked(day, raw)
+            except Exception:
+                invalid_days.append(name)
+    shadow_searcher = EdinetSearcher({})
+    if days:
+        rows = list(delta.compatibility_rows(days, shadow_searcher))
+        shadow_searcher.df_docs = pd.DataFrame(rows)
+    else:
+        shadow_searcher.df_docs = pd.DataFrame()
+    results = []
+    for code in codes:
+        live_bs = live_searcher.find_best_bs_doc(code)[0]
+        live_re = live_searcher.find_best_re_doc(code)
+        shadow_bs = shadow_searcher.find_best_bs_doc(code)[0]
+        shadow_re = shadow_searcher.find_best_re_doc(code)
+        results.append({
+            "code": code,
+            "bs_live": live_bs, "bs_shadow": shadow_bs,
+            "re_live": live_re, "re_shadow": shadow_re,
+            "bs_match": live_bs == shadow_bs,
+            "re_match": live_re == shadow_re,
+        })
+    payload = {
+        "days_captured": len(days),
+        "invalid_days": invalid_days,
+        "codes": len(results),
+        "bs_mismatch": [r["code"] for r in results if not r["bs_match"]],
+        "re_mismatch": [r["code"] for r in results if not r["re_match"]],
+        "results": results,
+    }
+    payload["all_match"] = not payload["bs_mismatch"] and not payload["re_mismatch"]
+    print(
+        "[DELTA-SHADOW-BEGIN] "
+        + json.dumps(payload, ensure_ascii=False)
+        + " [DELTA-SHADOW-END]"
+    )
+    return payload
+
+
 def run_shadow_comparison(zip_bytes, period_end, sec_diag):
     """shadow.py との並行比較（診断専用。抽出結果には一切影響しない）。
 
@@ -6575,6 +6668,11 @@ def main():
         action="store_true",
         help="Update only market and financial fields without scanning EDINET",
     )
+    parser.add_argument(
+        "--shadow-delta",
+        action="store_true",
+        help="Save daily EDINET document lists and compare index-based document selection with the live scan (diagnostics only)",
+    )
     args = parser.parse_args()
 
     if args.bs_only and args.financial_only:
@@ -6638,6 +6736,11 @@ def main():
             )
         ] + ["0000"] # 確実に365日スキャンさせるためのダミーコード
     
+    delta_capture_dir = ""
+    if getattr(args, "shadow_delta", False):
+        delta_capture_dir = os.path.join(args.debug_dir, "delta_days")
+        os.environ["DELTA_CAPTURE_DIR"] = delta_capture_dir
+
     searcher = None
     if not args.financial_only:
         searcher = EdinetSearcher(edinet_code_map)
@@ -6686,6 +6789,11 @@ def main():
         print("※単体更新モードのため、Shard指定は無視します。")
     else:
         print("※分散処理のため、各Shardごとに並行して処理が行われます。")
+
+    if getattr(args, "shadow_delta", False) and searcher is not None:
+        run_delta_shadow_comparison(
+            searcher, delta_capture_dir, target_codes
+        )
 
     financial_update_failures = []
     for i, code in enumerate(target_codes, 1):
