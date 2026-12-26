@@ -4459,12 +4459,14 @@ class BsAnalysisError(RuntimeError):
         self.details = details or {}
 
 
-def download_edinet_xbrl_package(doc_id, attempts=4, timeout=20):
+def download_edinet_xbrl_package(doc_id, attempts=4, timeout=20, *, on_attempt=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     failures = []
     for attempt in range(1, attempts + 1):
         try:
+            if on_attempt is not None:
+                on_attempt()
             res = requests.get(url, params=params, timeout=timeout)
             content = res.content or b""
             if res.status_code == 200 and content:
@@ -7487,16 +7489,19 @@ def main():
                     fin_data = empty_financial_data()
             combined_data.update(fin_data)
             
-            from vl4 import IssuerZip
-            pool = IssuerZip(download_edinet_xbrl_package) if os.getenv("VL5_ZIP")=="1" and args.dry_run and requested_codes else None
+            from zip_probe import ZipProbe
+            pool = ZipProbe(download_edinet_xbrl_package) if os.getenv("VL5_ZIP")=="1" and args.dry_run and requested_codes else None
             # B/S データの取得
             bs_doc_id, bs_desc, _ = searcher.find_best_bs_doc(code)
             if bs_doc_id:
                 bs_analysis_error = None
                 try:
+                    payload = pool.get(bs_doc_id, "bs") if pool else None
+                    if pool and payload is None:
+                        raise BsAnalysisError("download", "ZIP診断でBS解析を保留")
                     ret = analyze_bs_xbrl(
                         bs_doc_id,
-                        **({"zip_bytes":pool.get(bs_doc_id)} if pool else {}),
+                        **({"zip_bytes":payload} if pool else {}),
                         debug=args.debug_bs,
                         raise_on_error=args.debug_bs,
                         include_quality=True,
@@ -7611,11 +7616,15 @@ def main():
                         )
                 if re_sec_data is None:
                     sec_diag = {} if (args.debug_sec or args.debug_bs) else None
-                    zip_bytes = pool.get(re_doc_id) if pool else (
+                    zip_bytes = pool.get(re_doc_id, "note") if pool else (
                         download_edinet_zip(re_doc_id)
                         if sec_diag is not None
                         else None
                     )
+                    if pool and zip_bytes is None:
+                        print("[V5-ZIP] 注記の比較不可。未取得をゼロとして扱いません")
+                        time.sleep(1)
+                        continue
                     sec_candidates_out = []
                     sec_selection_out = {}
                     re_diag = {} if sec_diag is not None else None
