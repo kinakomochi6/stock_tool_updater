@@ -6728,18 +6728,15 @@ def _apply_delta_queue(args, searcher, target_codes, registry_db):
             db_for_registry = initialize_firebase()
         except Exception:
             db_for_registry = None
-    if db_for_registry is not None:
-        try:
-            for snap in db_for_registry.collection(
-                registry_mod.REGISTRY_COLLECTION
-            ).stream():
-                registry_docs[snap.id] = snap.to_dict() or {}
-        except Exception as exc:
-            print(
-                "[DELTA-QUEUE] 台帳の読み取りに失敗したため全社を対象にします: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            registry_docs = {}
+    if db_for_registry is None:
+        raise RuntimeError("::error::registry unavailable; incremental stopped")
+    try:
+        for snap in db_for_registry.collection(registry_mod.REGISTRY_COLLECTION).stream():
+            registry_docs[snap.id] = snap.to_dict() or {}
+    except Exception as exc:
+        raise RuntimeError("::error::registry read failed; incremental stopped") from exc
+    if not registry_docs and target_codes and not (args.dry_run and getattr(args,"codes","")):
+        raise RuntimeError("::error::empty registry; incremental stopped")
     versions = {"bs": ANALYSIS_BS_VERSION, "note": RE_SEC_CACHE_VERSION}
     parts = ("bs",) if args.bs_only else ("bs", "note")
     queue, deferred = delta_plan.compute_delta_queue(
