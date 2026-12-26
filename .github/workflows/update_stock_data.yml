@@ -1,8 +1,8 @@
 name: Update Stock Data
 
 concurrency:
-  group: update-stock-data-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && !inputs.full_financial_refresh && 'diagnose' || 'update-stock-data' }}-${{ github.ref }}
+  cancel-in-progress: false
 
 on:
   push:
@@ -31,6 +31,10 @@ on:
     - cron: '17 15 * * *'
   workflow_dispatch:
     inputs:
+      no_re_cache:
+        description: 'Force note extraction (selected dry runs only)'
+        type: boolean
+        default: false
       codes:
         description: 'Optional comma-separated stock codes'
         required: false
@@ -199,6 +203,12 @@ jobs:
 
       - name: Run selected codes
         env:
+          INPUT_CODES: ${{ inputs.codes }}
+          INPUT_DAYS: ${{ inputs.days_back }}
+          NO_RE_CACHE: ${{ inputs.no_re_cache }}
+          SAFE_DRY: ${{ inputs.dry_run }}
+          SET_NAME: ${{ inputs.test_set }}
+          SKIP_NOTES: ${{ inputs.bs_only || inputs.financial_only || inputs.incremental }}
           EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
           PYTHONUNBUFFERED: "1"
@@ -250,12 +260,19 @@ jobs:
             exit 0
           fi
 
-          ARGS=(firebase_master_test.py --days-back "${{ github.event.inputs.days_back }}")
-          if [ -n "${{ github.event.inputs.codes }}" ]; then
-            ARGS+=(--codes "${{ github.event.inputs.codes }}")
+          [[ "$INPUT_DAYS" =~ ^[0-9]{1,3}$ ]] || exit 2
+          ARGS=(firebase_master_test.py --days-back "$INPUT_DAYS")
+          if [[ -n "$INPUT_CODES" ]]; then
+            [[ "$INPUT_CODES" =~ ^[0-9A-Z]{4}([,[:space:]]+[0-9A-Z]{4})*$ ]] || exit 2
+            ARGS+=(--codes "$INPUT_CODES")
           fi
-          if [ "${{ github.event.inputs.test_set }}" != "none" ]; then
-            ARGS+=(--test-set "${{ github.event.inputs.test_set }}")
+          if [[ "$SET_NAME" != none ]]; then
+            ARGS+=(--test-set "$SET_NAME")
+          fi
+          if [[ "$NO_RE_CACHE" == true ]]; then
+            [[ "$SAFE_DRY" == true && "$SKIP_NOTES" != true ]] || exit 2
+            [[ -n "$INPUT_CODES" || "$SET_NAME" != none ]] || exit 2
+            ARGS+=(--no-re-cache)
           fi
           if [ "${{ github.event.inputs.debug_bs }}" = "true" ]; then
             ARGS+=(--debug-bs --debug-sec --debug-dir diagnostics)
@@ -312,7 +329,7 @@ jobs:
           retention-days: 30
 
   financial_refresh:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_financial_refresh == 'true' && !inputs.no_re_cache }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
