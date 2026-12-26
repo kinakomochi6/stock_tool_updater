@@ -5399,11 +5399,242 @@ def sec_skip_decision(prev_text, tbl_text):
     return None
 
 
+def capture_re_rollforwards(tbl, tbl_text, prev_text):
+    """賃貸等不動産のロールフォワード表（期首・増減・期末）を取り出す。
+
+    単位が明記されていない表と、3項目が揃わない表は対象外。
+    様式A（項目が行ラベル・値列が1つ）と様式B（項目が列見出し）に
+    対応し、取り出せた表のリストを返す。
+    """
+    debug = getattr(capture_re_rollforwards, "_debug_sink", None)
+    if "期首残高" not in tbl_text or (
+        "期末残高" not in tbl_text and "末残高" not in tbl_text
+    ):
+        if debug is not None and ("残高" in tbl_text or "時価" in tbl_text):
+            grid = []
+            for tr in tbl.find_all("tr")[:14]:
+                grid.append([normalize_str(c.get_text())[:40]
+                             for c in tr.find_all(["td", "th"])])
+            debug.append({"reason": "no_opening_or_closing_label",
+                          "text": tbl_text[:300], "grid": grid})
+        return []
+    if "増減" not in tbl_text:
+        if debug is not None:
+            debug.append({"reason": "no_change_label", "text": tbl_text[:300]})
+        return []
+    multiplier = find_unit(tbl_text) or find_unit(prev_text)
+    if multiplier is None:
+        if debug is not None:
+            debug.append({"reason": "unit_not_found", "text": tbl_text[:300]})
+        return []
+    rows = []
+    for tr in tbl.find_all("tr"):
+        cells = [normalize_str(c.get_text())
+                 for c in tr.find_all(["td", "th"])]
+        if cells:
+            rows.append(cells)
+
+    def as_int(v):
+        return int(v) if v is not None and float(v).is_integer() else v
+
+    results = []
+    if debug is not None:
+        grid = []
+        for tr in tbl.find_all("tr")[:14]:
+            grid.append([normalize_str(c.get_text())[:40]
+                         for c in tr.find_all(["td", "th"])])
+        debug.append({"reason": "labels_found_checking_layout",
+                      "text": tbl_text[:300], "grid": grid})
+    # 様式B: 項目が列見出し（標準的な賃貸等不動産の注記様式）
+    header_idx = None
+    cols = {}
+    for i, cells in enumerate(rows[:4]):
+        cols = {}
+        for j, cell in enumerate(cells):
+            if "期首残高" in cell:
+                cols["opening"] = j
+            elif "期末残高" in cell or "末残高" in cell:
+                cols["closing"] = j
+            elif "増減" in cell:
+                cols["change"] = j
+        if len(cols) == 3:
+            header_idx = i
+            break
+    if header_idx is not None:
+        data = []
+        for cells in rows[header_idx + 1:]:
+            if len(cells) <= max(cols.values()):
+                continue
+            o = parse_securities_number(cells[cols["opening"]])
+            c = parse_securities_number(cells[cols["change"]])
+            cl = parse_securities_number(cells[cols["closing"]])
+            if o is None or c is None or cl is None:
+                continue
+            label = "".join(cells[:cols["opening"]])
+            data.append((label, o, c, cl))
+        chosen = None
+        for item in data:
+            if "賃貸等不動産" in item[0] or "合計" in item[0]:
+                chosen = item
+                break
+        if chosen is None:
+            # 期間が行になっている様式（三井不動産型）では当期行を選ぶ。
+            for item in data:
+                if "当連結" in item[0] or "当事業" in item[0]:
+                    chosen = item
+                    break
+        if chosen is None and data:
+            # カテゴリ行ラベルが無い表は期間行の表とみなし、最終行
+            # （当期）を採る。期末残高が採用簿価と一致するかは
+            # evaluate_re_rollforward 側で照合される。
+            chosen = data[-1]
+        if chosen is not None:
+            _label, o, c, cl = chosen
+            results.append({
+                "opening": as_int(o), "change": as_int(c),
+                "closing": as_int(cl), "multiplier": multiplier,
+            })
+            return results
+    # 様式A: 項目が行ラベル（ラベル列は1列とは限らない。カテゴリ列と
+    # 項目列の2列構成がある）。期間は列で、見出し行の期間の並びと
+    # 値列の並びを順序で対応させて当期列を特定する。1つの表に複数
+    # カテゴリのブロックがある場合は合算したロールフォワードを作る。
+    label_rows = []
+    for idx, cells in enumerate(rows):
+        found = []
+        for j, cell in enumerate(cells):
+            if "期首残高" in cell:
+                found.append(("opening", j))
+            elif "期末残高" in cell or "末残高" in cell:
+                found.append(("closing", j))
+            elif "増減" in cell:
+                found.append(("change", j))
+        if len(found) == 1:
+            key, label_col = found[0]
+            label_rows.append((idx, key, label_col, cells))
+    if label_rows:
+        # 見出し行から期間の並びを求め、当期の順位を決める。
+        # 値列の位置は行ごとにずれることがあるため、列番号ではなく
+        # 「その行の数値セルのうち当期の順位のもの」を採用する。
+        periods = []
+        for cells in rows[:label_rows[0][0]]:
+            for j, cell in enumerate(cells):
+                if "当連結会計年度" in cell or "当事業年度" in cell:
+                    periods.append((j, "current"))
+                elif "前連結会計年度" in cell or "前事業年度" in cell:
+                    periods.append((j, "prior"))
+        periods.sort()
+        current_rank = None
+        for rank, (_j, role) in enumerate(periods):
+            if role == "current":
+                current_rank = rank
+                break
+        blocks = []
+        block = {}
+        for _idx, key, label_col, cells in label_rows:
+            if key == "opening" and block:
+                blocks.append(block)
+                block = {}
+            if key in block:
+                continue
+            numeric = []
+            for j in range(label_col + 1, len(cells)):
+                v = parse_securities_number(cells[j])
+                if v is not None:
+                    numeric.append(v)
+            v = None
+            if current_rank is not None and len(numeric) == len(periods):
+                v = numeric[current_rank]
+            elif current_rank is None and len(numeric) == 1:
+                v = numeric[0]
+            if v is not None:
+                block[key] = as_int(v)
+            if len(block) == 3:
+                blocks.append(block)
+                block = {}
+        if block:
+            blocks.append(block)
+        complete = [
+            b for b in blocks
+            if all(k in b for k in ("opening", "change", "closing"))
+        ]
+        if complete:
+            total = {
+                k: sum(b[k] for b in complete)
+                for k in ("opening", "change", "closing")
+            }
+            total["multiplier"] = multiplier
+            total["blocks"] = len(complete)
+            results.append(total)
+    return results
+
+
+def evaluate_re_rollforward(rollforwards, doc_end_iso, adopted_book_yen):
+    """ロールフォワード照合（診断専用・本番値には影響しない）。
+
+    - 各表: 期首 + 増減 = 期末（guard_v6.roll）
+    - 当期表: 期末残高 = 採用した簿価 か
+    - 前期表がある場合: 当期の期首 = 前期の期末 か
+    """
+    import guard_v6
+    result = {"captured": len(rollforwards), "tables": []}
+    entries = []
+    for rf in rollforwards:
+        end = guard_v6.header_end(rf.get("period_heading") or "")
+        entry = {
+            "end": end,
+            "closing_yen": rf["closing"] * rf["multiplier"],
+            "opening_yen": rf["opening"] * rf["multiplier"],
+            "change_yen": rf["change"] * rf["multiplier"],
+            "multiplier": rf["multiplier"],
+        }
+        entries.append(entry)
+        result["tables"].append(entry)
+    current = None
+    prior = None
+    if doc_end_iso:
+        for entry in entries:
+            if entry["end"] == doc_end_iso:
+                current = entry
+            elif entry["end"] and entry["end"] < doc_end_iso:
+                if prior is None or entry["end"] > prior["end"]:
+                    prior = entry
+    for entry in entries:
+        previous = None
+        if entry is current and prior is not None:
+            previous = prior["closing_yen"]
+        entry["roll"] = guard_v6.roll(
+            entry["opening_yen"], entry["change_yen"],
+            entry["closing_yen"], previous, entry["multiplier"],
+        )
+        entry["arithmetic_ok"] = entry["roll"] in ("pass", "partial")
+    if current is not None:
+        result["current_end"] = current["end"]
+        result["current_arithmetic_ok"] = current["arithmetic_ok"]
+        result["current_roll"] = current["roll"]
+        if prior is not None:
+            result["opening_matches_prior_closing"] = (
+                current["roll"] == "pass"
+            )
+        if adopted_book_yen:
+            tol = max(2 * current["multiplier"],
+                      abs(current["closing_yen"]) * 0.001)
+            result["closing_matches_book"] = (
+                abs(current["closing_yen"] - adopted_book_yen) <= tol
+            )
+            result["adopted_book_yen"] = adopted_book_yen
+    return result
+
+
 def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None, sec_diagnostics=None, zip_bytes=None, sec_candidates_out=None, sec_selection_out=None, doc_end_iso=None, sec_issuer=None):
     url = f"{EDINET_API_BASE_URL}/documents/{doc_id}"
     params = {"type": 1, "Subscription-Key": EDINET_API_KEY}
     final_res = {"Book": 0, "Market": 0, "Sec_Profit": 0}
     structural_candidates = []
+    re_rollforwards = []
+    rf_debug = [] if real_estate_diagnostics is not None else None
+    if rf_debug is not None:
+        capture_re_rollforwards._debug_sink = rf_debug
     independent_candidates = []
     scan_stats = {
         "html_files_total": 0,
@@ -5510,6 +5741,20 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
 
                         if is_re_target:
                             scan_stats["relevant_tables"] += 1
+                            for rf in capture_re_rollforwards(
+                                tbl, tbl_text, effective_context
+                            ):
+                                heading_matches = re.findall(
+                                    r"(?:当連結会計年度|当事業年度)[(（][^)）]*[)）]",
+                                    prev_text + tbl_text,
+                                )
+                                rf["period_heading"] = (
+                                    heading_matches[-1]
+                                    if heading_matches else None
+                                )
+                                rf["file"] = h_file
+                                rf["table_index"] = table_index
+                                re_rollforwards.append(rf)
                             structural_candidates.append(extract_table_candidate(
                                 tbl,
                                 effective_context,
@@ -5721,6 +5966,18 @@ def analyze_real_estate_and_securities_html(doc_id, real_estate_diagnostics=None
         real_estate_diagnostics["legacy_market_value_oku"] = legacy_m_oku
         real_estate_diagnostics["final_book_value_oku"] = b_oku
         real_estate_diagnostics["final_market_value_oku"] = m_oku
+        real_estate_diagnostics["rollforwards"] = re_rollforwards
+        real_estate_diagnostics["rollforward_check"] = (
+            evaluate_re_rollforward(
+                re_rollforwards, doc_end_iso, publishable_book
+            )
+        )
+        if rf_debug is not None:
+            rf_debug.sort(
+                key=lambda e: 0 if e["reason"].startswith("labels_found") else 1
+            )
+            real_estate_diagnostics["rollforward_debug"] = rf_debug[:10]
+            capture_re_rollforwards._debug_sink = None
     if sec_diagnostics is not None:
         sec_diagnostics["doc_id"] = doc_id
         sec_diagnostics["final_sec_profit_oku"] = sec_oku
@@ -7024,8 +7281,10 @@ def main():
                     )
                     sec_candidates_out = []
                     sec_selection_out = {}
+                    re_diag = {} if sec_diag is not None else None
                     re_sec_data = analyze_real_estate_and_securities_html(
-                        re_doc_id, sec_diagnostics=sec_diag, zip_bytes=zip_bytes,
+                        re_doc_id, real_estate_diagnostics=re_diag,
+                        sec_diagnostics=sec_diag, zip_bytes=zip_bytes,
                         sec_candidates_out=sec_candidates_out,
                         sec_selection_out=sec_selection_out,
                         doc_end_iso=_guard_doc_end(searcher, re_doc_id),
@@ -7102,6 +7361,23 @@ def main():
                             + json.dumps(guard_compact, ensure_ascii=False)
                             + " [GUARDV6-END]"
                         )
+                        if re_diag is not None:
+                            rf_compact = {
+                                "doc_id": re_doc_id,
+                                "book_oku": re_sec_data.get("不動産_簿価_億"),
+                                "market_oku": re_sec_data.get("不動産_時価_億"),
+                                "rollforward_check": re_diag.get(
+                                    "rollforward_check"
+                                ),
+                                "rollforward_debug": re_diag.get(
+                                    "rollforward_debug"
+                                ),
+                            }
+                            print(
+                                "[RE-ROLLFORWARD-BEGIN] "
+                                + json.dumps(rf_compact, ensure_ascii=False)
+                                + " [RE-ROLLFORWARD-END]"
+                            )
                 combined_data.update(re_sec_data)
                 combined_data[RE_SEC_DOC_ID_FIELD] = re_doc_id
                 combined_data[RE_SEC_VERSION_FIELD] = RE_SEC_CACHE_VERSION
