@@ -4496,9 +4496,9 @@ def download_edinet_xbrl_package(doc_id, attempts=4, timeout=20):
     )
 
 
-def analyze_bs_xbrl(doc_id, debug=False, raise_on_error=False, include_quality=False):
+def analyze_bs_xbrl(doc_id, debug=False, raise_on_error=False, include_quality=False, zip_bytes=None):
     try:
-        z_data = download_edinet_xbrl_package(doc_id)
+        z_data = io.BytesIO(zip_bytes) if zip_bytes is not None else download_edinet_xbrl_package(doc_id)
     except BsAnalysisError:
         if raise_on_error:
             raise
@@ -7487,6 +7487,8 @@ def main():
                     fin_data = empty_financial_data()
             combined_data.update(fin_data)
             
+            from vl4 import IssuerZip
+            pool = IssuerZip(download_edinet_xbrl_package) if os.getenv("VL5_ZIP")=="1" and args.dry_run and requested_codes else None
             # B/S データの取得
             bs_doc_id, bs_desc, _ = searcher.find_best_bs_doc(code)
             if bs_doc_id:
@@ -7494,6 +7496,7 @@ def main():
                 try:
                     ret = analyze_bs_xbrl(
                         bs_doc_id,
+                        **({"zip_bytes":pool.get(bs_doc_id)} if pool else {}),
                         debug=args.debug_bs,
                         raise_on_error=args.debug_bs,
                         include_quality=True,
@@ -7608,7 +7611,7 @@ def main():
                         )
                 if re_sec_data is None:
                     sec_diag = {} if (args.debug_sec or args.debug_bs) else None
-                    zip_bytes = (
+                    zip_bytes = pool.get(re_doc_id) if pool else (
                         download_edinet_zip(re_doc_id)
                         if sec_diag is not None
                         else None
