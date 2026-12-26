@@ -36,3 +36,23 @@ class History(unittest.TestCase):
         self.assertEqual(report["rate"], .5)
         self.assertEqual(report["reasons"], {"per": 1})
         self.assertEqual(data, {"new": 0, "株価": 1})
+    def test_edinet_and_master_contract(self):
+        import ast
+        from pathlib import Path
+        tree = ast.parse(Path(__file__).with_name('firebase_master_test.py').read_text())
+        constants = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                constants[node.targets[0].id] = node.value
+        def strings(name):
+            return {ast.literal_eval(constants[x.id] if isinstance(x, ast.Name) else x)
+                    for x in constants[name].elts}
+        expected = strings('DISPLAY_ORDER') | strings('BS_VALIDATION_FIELDS') | strings('RE_SEC_VALUE_FIELDS')
+        for x in constants['BS_VALUE_FIELDS'].right.elts:
+            expected.add(ast.literal_eval(constants[x.id] if isinstance(x,ast.Name) else x))
+        for name in ('RE_SEC_DOC_ID_FIELD','RE_SEC_VERSION_FIELD','BS_ACCEPTED_AT_FIELD','BS_ACCEPTED_DOCUMENT_FIELD'):
+            expected.add(ast.literal_eval(constants[name]))
+        expected.update({'データ最終更新日','B/S_検証日時','不動産_取得書類',
+                         '有価証券_含み益_候補_億','有価証券_検証状態','有価証券_検証理由'})
+        self.assertEqual(set(FIELDS['edinet']),expected)
+        self.assertEqual(set(FIELDS['master']),{'★企業名','★市場区分','★業種'})

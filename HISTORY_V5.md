@@ -6,3 +6,22 @@ VL5_SEPARATE=1 と --dry-run --codes を組み合わせる。テストセット�
 履歴の無配・赤字・短期上場は別途確認する。未登録キーを検出しても診断を継続する。
 従来の価格・履歴書込と台帳の appliedAt 更新条件は維持する。正確性は未保証。
 切替には実測と承認が必要。work は自動起動しない。
+
+## owners_v5.json の出所と再検証
+
+基準は stock_tool_updater の main 20e4da756e9ad2ff842377163601ea88f3c846da、
+firebase_master_test.py の blob 859330297b29e5d0137dd6b14fbcd7313e24a793。
+静的な出力契約から作った初版であり、Firestore全件に存在するキーの実測一覧ではない。
+
+|所有者|件数|出所|
+|---|---:|---|
+|price|13|CURRENT_FINANCIAL_DATA_FIELDS|
+|history|12|empty_financial_data の戻り値から price を除いたもの|
+|master|3|combined_data 初期化時の ★企業名・★市場区分・★業種|
+|edinet|511|DISPLAY_ORDER のユニーク481項目と追加30項目|
+
+追加30項目は BS_VALUE_FIELDS・BS_VALIDATION_FIELDS・RE_SEC_VALUE_FIELDS、
+隠し資産の書類IDと抽出版、取得書類、証券の候補と検証状態・理由、
+add_firestore_update_timestamps の管理キーの和集合から DISPLAY_ORDER を除いて求める。
+所有者の重複と漏れは test_history_v5 で確認する。追加時は本体と契約を同時にレビューし、
+限定ドライランで未知項目を確認してから判定する。work の本番接続は実測・承認まで行わない。
