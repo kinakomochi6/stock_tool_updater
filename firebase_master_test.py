@@ -6702,8 +6702,8 @@ def build_searcher_from_snapshot(directory, edinet_code_map):
 def _apply_delta_queue(args, searcher, target_codes, registry_db):
     """台帳と現在の選択から差分キューを作り、対象会社だけを返す（PR-C）。
 
-    台帳が読めない場合は全社を対象にする（安全側）。ただし判定自体が
-    失敗した場合は例外にして、全社実行へ落ちないようにする。
+    台帳に接続できない場合や読み取り・判定に
+    失敗した場合は停止する。空台帳は個別コードのドライランのみ許可する。
     """
     now = datetime.datetime.now(datetime.timezone.utc)
     selections = {}
