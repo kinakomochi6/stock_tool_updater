@@ -20,6 +20,7 @@ import json
 import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlparse
 from bs_test_sets import BS_TEST_SETS, get_test_set_codes
+import registry as registry_mod
 from real_estate_extractor import (
     REAL_ESTATE_MARKERS,
     classify_real_estate_outcome,
@@ -6506,6 +6507,94 @@ def lookup_doc_period_end(searcher, doc_id):
         return None
 
 
+def _record_company_registry(registry_db, run_id, epoch, *, args, code,
+                             searcher, bs_doc_id, bs_quality, conclusive,
+                             document_status, re_doc_id, combined_data,
+                             write_done, error=None, log_detail=False):
+    """会社台帳へ1社分の選択・試行・適用・状態を記録する（差分化 PR-B）。
+
+    失敗しても例外を外に出さない。dry_run 時は書き込まず、
+    対象を絞った実行でのみ内容をログに出す。
+    """
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        period_end = ""
+        if bs_doc_id and searcher is not None:
+            try:
+                period_end = lookup_doc_period_end(searcher, bs_doc_id) or ""
+            except Exception:
+                period_end = ""
+        bs_sig = registry_mod.bs_signature(
+            code, bs_doc_id, period_end, ANALYSIS_BS_VERSION
+        )
+        if error is not None:
+            bs_state = "error"
+        elif bs_doc_id:
+            bs_state = (
+                bs_quality.get("status", "unknown")
+                if conclusive else "source_incomplete"
+            )
+        else:
+            bs_state = document_status if conclusive else "source_incomplete"
+        bs_applied = bool(
+            error is None and write_done and conclusive
+            and bs_quality.get("publish_bs_values", False)
+        )
+        bs_part = registry_mod.build_part(
+            selected=bs_doc_id, signature=bs_sig, state=bs_state,
+            applied=bs_applied, now=now, error=error,
+        )
+        note_part = None
+        note_sig = ""
+        note_state = None
+        if not args.bs_only:
+            note_sig = registry_mod.note_signature(
+                code, re_doc_id, RE_SEC_CACHE_VERSION
+            )
+            if error is not None:
+                note_state = "error"
+            else:
+                note_state = combined_data.get("不動産_検証状態") or "not_found"
+            note_applied = bool(
+                error is None and write_done and re_doc_id
+                and note_state == "verified"
+            )
+            note_part = registry_mod.build_part(
+                selected=re_doc_id, signature=note_sig, state=note_state,
+                applied=note_applied, now=now, error=error,
+            )
+        record = registry_mod.build_company_record(
+            run_id=run_id, bs_part=bs_part, note_part=note_part,
+            history_applied=bool(
+                error is None and write_done and not args.bs_only
+            ),
+            now=now,
+        )
+        if args.dry_run or registry_db is None:
+            if log_detail:
+                print(
+                    " -> [REGISTRY] "
+                    + json.dumps(
+                        {"code": code, "bs_state": bs_state,
+                         "bs_applied": bs_applied,
+                         "note_state": note_state},
+                        ensure_ascii=False,
+                    )
+                )
+            return
+        work_id = f"{run_id}:{code}:{bs_sig}:{note_sig}"
+        registry_mod.record_company(
+            registry_db, code, record, run_id=run_id, epoch=epoch,
+            work_id=work_id,
+            transactional=getattr(firestore, "transactional", None),
+        )
+    except Exception as exc:
+        print(
+            " -> [REGISTRY] 台帳記録に失敗しましたが処理は続行します: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
 def run_delta_shadow_comparison(live_searcher, capture_dir, codes):
     """保存した日別一覧から書類選択を再現し、実走査の選択と比較する。
 
@@ -6976,6 +7065,25 @@ def main():
             readable_ref = initialize_firebase().collection('companies')
         except Exception:
             readable_ref = None
+
+    # 会社台帳（差分化 PR-B）の実行コンテキスト。記録は本処理を止めない。
+    registry_run_id = (
+        os.environ.get("GITHUB_RUN_ID") or registry_mod.default_run_id()
+    )
+    registry_epoch = int(time.time())
+    registry_db = None if args.dry_run else db
+    if registry_db is not None:
+        try:
+            registry_mod.touch_run_state(
+                registry_db, run_id=registry_run_id,
+                epoch=registry_epoch,
+                now=datetime.datetime.now(datetime.timezone.utc),
+            )
+        except Exception as exc:
+            print(
+                "[REGISTRY] 実行状態の記録に失敗しましたが処理は続行します: "
+                f"{type(exc).__name__}: {exc}"
+            )
 
     companies_list = get_all_listed_codes()
     
@@ -7458,6 +7566,7 @@ def main():
                     )
             if args.bs_only:
                 retain_only_bs_update_fields(combined_data)
+            registry_write_done = False
             if args.dry_run:
                 print(" -> [DRY RUN] Firestore保存をスキップしました。")
             elif args.bs_only and not bs_validation_conclusive:
@@ -7470,7 +7579,19 @@ def main():
                     record_data_update=not args.bs_only,
                 )
                 collection_ref.document(str(code)).set(combined_data, merge=True)
-            
+                registry_write_done = True
+
+            _record_company_registry(
+                registry_db, registry_run_id, registry_epoch,
+                args=args, code=code, searcher=searcher,
+                bs_doc_id=bs_doc_id, bs_quality=bs_quality,
+                conclusive=bs_validation_conclusive,
+                document_status=locals().get("document_status"),
+                re_doc_id=re_doc_id, combined_data=combined_data,
+                write_done=registry_write_done,
+                log_detail=bool(requested_codes) or args.debug_bs,
+            )
+
             if not args.bs_only:
                 print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data['4年平均自社株買い_億']}億円")
             if bs_quality.get("publish_bs_values", False):
@@ -7488,6 +7609,17 @@ def main():
             
         except Exception as e:
             print(f" -> [エラー] {code} の処理中にエラーが発生しました: {e}")
+            _record_company_registry(
+                registry_db, registry_run_id, registry_epoch,
+                args=args, code=code, searcher=searcher,
+                bs_doc_id=locals().get("bs_doc_id"),
+                bs_quality=locals().get("bs_quality") or {"status": "error"},
+                conclusive=False, document_status=None,
+                re_doc_id=locals().get("re_doc_id"),
+                combined_data=locals().get("combined_data") or {},
+                write_done=False, error=e,
+                log_detail=bool(requested_codes) or args.debug_bs,
+            )
             if args.bs_only and not args.dry_run:
                 raise
             
