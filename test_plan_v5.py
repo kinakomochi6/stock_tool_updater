@@ -27,3 +27,24 @@ class Planning(unittest.TestCase):
                  results=[dict(docID='B',parentDocID='A',seqNumber=1)])
         with self.assertRaises(RuntimeError):rebuild_index(old,{d:raw},[d],d,lambda _:(None,'failed'))
         self.assertEqual(old[d],[])
+    def test_provenance_both_paths(self):
+        from edinet_delta import compatibility_rows
+        from plan_v5 import evidence
+        from pathlib import Path
+        import ast
+        from types import SimpleNamespace
+        day=dt.date(2026,6,25)
+        item=dict(docID='AB',seqNumber=7,submitDateTime='2026-06-25 15:30',
+                  docTypeCode='130',parentDocID='AA',periodEnd='2026-03-31')
+        searcher=SimpleNamespace(_period_end_for_document=lambda row:row['periodEnd'])
+        snapshot=next(compatibility_rows({day:[item]},searcher))
+        tree=ast.parse(Path(__file__).with_name('firebase_master_test.py').read_text())
+        append=next(n for n in ast.walk(tree) if isinstance(n,ast.Call)
+            and isinstance(n.func,ast.Attribute) and n.func.attr=='append'
+            and getattr(n.func.value,'id','')=='all_docs')
+        live=eval(compile(ast.Expression(append.args[0]),'row','eval'),
+                  dict(item=item,target_date=day,doc_type='130',xbrl_flag='',self=searcher))
+        self.assertEqual(evidence(live),evidence(snapshot))
+        self.assertEqual(evidence(live)['submitDateTime'],'2026-06-25T15:30:00')
+        self.assertEqual(evidence(live)['correction'],'correction')
+        self.assertEqual(evidence(dict(live,docTypeCode='120'))['correction'],'original')

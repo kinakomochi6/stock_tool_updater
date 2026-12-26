@@ -18,7 +18,10 @@ def evidence(row):
         return date.fromisoformat(str(x)[:10]).isoformat() if x else ''
     t=row.get('submitDateTime')
     if not row.get('docID') or not row.get('fileDate'):raise ValueError('provenance')
-    return dict(v=2,doc=row['docID'],fileDate=iso(row['fileDate']),seqNumber=int(row['seqNumber']),
+    kind = str(row.get("docTypeCode") or "")
+    correction = ("correction" if kind in {"040","130","150","170"} else
+                  "original" if kind in {"030","120","140","160"} else "unknown")
+    return dict(v=2,correction=correction,doc=row['docID'],fileDate=iso(row['fileDate']),seqNumber=int(row['seqNumber']),
                 period_end=iso(row.get('periodEnd')),parentDocID=row.get('parentDocID') or '',
                 docTypeCode=str(row.get('docTypeCode') or ''),
                 submitDateTime=datetime.fromisoformat(str(t)).isoformat() if t else '')
