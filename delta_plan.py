@@ -23,7 +23,7 @@ def _ledger_part(raw):
 
 
 def compute_delta_queue(codes, selections, registry_docs, versions, now,
-                        parts=("bs", "note")):
+                        parts=("bs", "note"), *, events_by_code=None):
     """処理が必要な会社だけを返す。
 
     selections: {code: {"bs": evidence|None, "note": evidence|None}}
@@ -38,7 +38,8 @@ def compute_delta_queue(codes, selections, registry_docs, versions, now,
         doc = registry_docs.get(code) or {}
         ledger = {p: _ledger_part(doc.get(p)) for p in ("bs", "note")}
         result = job(code, selected, ledger, versions,
-                     {"bs": [], "note": []}, now)
+                     ({"bs": [], "note": []} if events_by_code is None
+                      else events_by_code[code]), now)
         tasks = {}
         for part, task in result["tasks"].items():
             if part not in parts:
