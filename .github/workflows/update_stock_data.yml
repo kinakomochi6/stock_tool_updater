@@ -137,6 +137,7 @@ jobs:
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
           ALLOW_FULL_FIRESTORE_WRITE: "1"
           PYTHONUNBUFFERED: "1"
+          DELTA_CAPTURE_DIR: ${{ matrix.shard == 0 && 'delta_capture' || '' }}
         run: |
           if [ "${{ github.ref_name }}" = "bs-repair" ]; then
             set +e
@@ -151,6 +152,15 @@ jobs:
           else
             python firebase_master_test.py --total-shards 8 --shard-index ${{ matrix.shard }}
           fi
+
+      - name: Upload scheduled delta days (shard 0)
+        if: ${{ always() && matrix.shard == 0 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-days-scheduled
+          path: delta_capture/*.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   manual_guard:
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.codes == '' && github.event.inputs.test_set == 'none' && github.event.inputs.full_financial_refresh != 'true' }}
