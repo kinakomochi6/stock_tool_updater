@@ -143,3 +143,60 @@ def test_maintenance(monkeypatch):
     rows = m.extend_rows(previous, docs, fetch)
     fetch.assert_called_once_with("2025")
     assert len(rows) == 10 and rows[-1]["end"] == "2016-12-31"
+
+
+def test_failure_status(monkeypatch, capsys):
+    import sys
+    import ten_backfill as b
+    app = MagicMock()
+    app.load_edinet_code_map.return_value = {"1234": {"E12345"}}
+    monkeypatch.setitem(sys.modules, "firebase_master_test", app)
+    monkeypatch.setenv("CODES", "1234")
+    monkeypatch.setattr(b, "index_days", lambda *_: [])
+    with pytest.raises(RuntimeError, match="1234"):
+        b.main()
+    assert "1234 保留 ValueError: no annual reports" in capsys.readouterr().out
+
+
+def test_correction_limits_contiguous_history():
+    import ten_backfill as b
+    docs = [dict(r, edinetCode="E12345", secCode="12340", withdrawalStatus="0",
+                 disclosureStatus="0", docTypeCode="120", xbrlFlag="1") for r in reports()]
+    correction = dict(docs[3], docID="amend", docTypeCode="130", parentDocID="2022",
+                      periodEnd=None, xbrlFlag="0")
+    def choose(item):
+        return b.select(b.annual_docs([item, *docs]), "1234", {"1234": {"E12345"}})[1]
+    assert [r["docID"] for r in choose(correction)] == ["2025", "2024", "2023"]
+    for parent in ("2025", "unknown"):
+        with pytest.raises(ValueError, match="review"):
+            choose(dict(correction, parentDocID=parent))
+    with pytest.raises(ValueError, match="mismatch"):
+        choose(dict(correction, edinetCode="E54321"))
+
+
+def test_ifrs_financing_cash_flows():
+    tags = [
+        ("jpigp", "PaymentsForPurchaseOfTreasurySharesFinCFIFRS", "JPY", [-100000000]),
+        ("jpigp", "NetDecreaseIncreaseInTreasurySharesFinCFIFRS", "JPY", [-2, -2]),
+        ("jpigp", "DividendsPaidFinCFIFRS", "JPY", [-400000000, -1]),
+        ("jpigp", "DividendsPaidToOwnersOfParentFinCFIFRS", "JPY", [-300000000]),
+        ("jpigp", "DividendsPaidToNonControllingInterestsFinCFIFRS", "JPY", [-100000000])]
+    rows = t.annual_series(reports(2), lambda d: package(d, tags, "IFRS"))
+    assert t.operations(rows)["10年平均総還元額_億"] == 4
+    assert rows[1]["facts"]["dividend"]["value"] == -1
+    assert "buy" not in rows[1]["facts"]
+
+
+def test_per_normalizes_split_across_filing_vintages():
+    docs = [dict(r, submitDateTime=r["periodEnd"][:4]+"-12-31 15:00") for r in reports()]
+    def download(doc):
+        return package(doc, [("jpcrp", "BasicEarningsLossPerShareIFRSSummaryOfBusinessResults",
+                              "JPYPerShares", [10 if int(doc) >= 2022 else 30]*5)], "IFRS")
+    rows = t.annual_series(docs, download)
+    market = dict(close={r["end"]: 100 for r in rows}, shares=1,
+                  splits=["2022-03-01"], split_ratios={"2022-03-01": 3})
+    out = t.market_metrics(rows, market)
+    assert out["10年平均PER_赤字除_年数"] == 10
+    assert out["10年平均PER_赤字除"] == 10
+    assert t.comparable_eps(rows[-1], dict(market, split_ratios={})) is None
+    assert t.comparable_eps(rows[4], dict(market, split_ratios={"2022-03-01": 2})) is None
