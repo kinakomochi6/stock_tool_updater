@@ -71,7 +71,9 @@ def collect(reports, download, selectors, offsets=(0, 5)):
         for i, row in enumerate(rows[offset:offset+5]):
             prefix = f"Prior{i}Year" if i else "CurrentYear"
             for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
-                if i >= depth or (depth == 5 and offset not in (0, 5)):
+                # Preserve the original cross-report checks for the three aggregate inputs.
+                extra_summary = depth == 5 and key not in ("income", "ordinary", "eps")
+                if i >= depth or (extra_summary and offset not in (0, 5)):
                     continue
                 instant = key in INSTANT
                 ctx = prefix + ("Instant" if instant else "Duration")

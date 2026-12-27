@@ -127,3 +127,15 @@ def test_market_columns():
     ticker.history.assert_called_once_with(period="10y", auto_adjust=False)
     assert market["close"] == {"2025-12-31": 75}
     assert market["unadjusted"] == {"2025-12-31": 100}
+
+
+def test_aggregate_inputs_still_check_overlapping_filings():
+    def download(doc):
+        return package(doc, [
+            ("jpcrp", "BasicEarningsLossPerShareSummaryOfBusinessResults", "JPYPerShares",
+             [10 if doc == "2025" else 20]*5),
+            ("jpcrp", "NetSalesSummaryOfBusinessResults", "JPY", [int(doc)]*5)])
+    rows = t.annual_series(reports(3), download)
+    assert rows[2]["issues"]["eps"] == "conflicting reports"
+    assert rows[2]["facts"]["sales"]["docID"] == "2025"
+    assert "EPS" not in t.display_values(rows[2], {})
