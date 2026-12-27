@@ -50,7 +50,7 @@ class History(unittest.TestCase):
         expected = strings('DISPLAY_ORDER') | strings('BS_VALIDATION_FIELDS') | strings('RE_SEC_VALUE_FIELDS')
         for x in constants['BS_VALUE_FIELDS'].right.elts:
             expected.add(ast.literal_eval(constants[x.id] if isinstance(x,ast.Name) else x))
-        for name in ('RE_SEC_DOC_ID_FIELD','RE_SEC_VERSION_FIELD','BS_ACCEPTED_AT_FIELD','BS_ACCEPTED_DOCUMENT_FIELD'):
+        for name in ('ORDINARY_CACHE_FIELD','RE_SEC_DOC_ID_FIELD','RE_SEC_VERSION_FIELD','BS_ACCEPTED_AT_FIELD','BS_ACCEPTED_DOCUMENT_FIELD'):
             expected.add(ast.literal_eval(constants[name]))
         expected.update({'データ最終更新日','B/S_検証日時','不動産_取得書類',
                          '有価証券_含み益_候補_億','有価証券_検証状態','有価証券_検証理由'})

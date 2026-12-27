@@ -6145,6 +6145,80 @@ def as_finite_number(value):
     return number if np.isfinite(number) else None
 
 
+ORDINARY_CACHE_FIELD = "経常利益_有報系列_v1"
+ORDINARY_CONTEXTS = ("CurrentYearDuration", "Prior1YearDuration",
+                     "Prior2YearDuration", "Prior3YearDuration")
+
+
+def annual_ordinary_incomes(payload):
+    """有報の主要な経営指標等の推移から直近4期の経常利益（円）を取得。"""
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        name = next((n for n in archive.namelist()
+                     if "PublicDoc/" in n and n.endswith(".xbrl")), None)
+        if not name:
+            raise ValueError("有報XBRLなし")
+        with archive.open(name) as stream:
+            root = ET.parse(stream).getroot()
+
+    dei = {}
+    amounts = {}
+    for fact in root:
+        namespace, _, tag = fact.tag.rpartition("}")
+        if "/jpdei/" in namespace and tag.endswith("DEI"):
+            dei[tag] = (fact.text or "").strip()
+        if ("/jpcrp/" not in namespace or tag != "OrdinaryIncomeLossSummaryOfBusinessResults"
+                or fact.get("unitRef") != "JPY"
+                or fact.get("{http://www.w3.org/2001/XMLSchema-instance}nil") in ("true", "1")):
+            continue
+        context = fact.get("contextRef", "")
+        amount = as_finite_number(fact.text)
+        if amount is not None:
+            amounts.setdefault(context, set()).add(amount)
+
+    if dei.get("AccountingStandardsDEI") != "Japan GAAP":
+        return []
+    consolidated = dei.get("WhetherConsolidatedFinancialStatementsArePreparedDEI")
+    if consolidated not in ("true", "1", "false", "0"):
+        return []
+    suffix = ""
+    if consolidated in ("false", "0") and any(
+            c + "_NonConsolidatedMember" in amounts for c in ORDINARY_CONTEXTS):
+        suffix = "_NonConsolidatedMember"
+    return [next(iter(values)) for c in ORDINARY_CONTEXTS
+            if len(values := amounts.get(c + suffix, ())) == 1]
+
+
+def apply_ordinary_income(data, meta, doc_id, existing, payload):
+    """旧税引前利益は再利用しない。取得・解析失敗はキャッシュせず再試行する。"""
+    cached = (existing or {}).get(ORDINARY_CACHE_FIELD)
+    values = []
+    series = cached.get("yen") if isinstance(cached, dict) else None
+    if (doc_id and isinstance(series, list) and cached.get("doc_id") == doc_id
+            and len(series) <= 4 and all(isinstance(v, (float, int)) and np.isfinite(v)
+                                         for v in series)):
+        values = series
+    elif doc_id:
+        try:
+            values = annual_ordinary_incomes(payload if payload is not None
+                                            else download_edinet_zip(doc_id))
+        except (ValueError, ET.ParseError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
+            print(f" -> [経常利益] {doc_id} 取得・解析失敗: {exc}")
+        else:
+            data[ORDINARY_CACHE_FIELD] = {"doc_id": doc_id, "yen": values}
+
+    # 他の年次最小値と同じく、欠測期を除外し全欠測は初期値0。
+    data["4年最低経常利益_億"] = round(min(values) / 100000000, 1) if values else 0
+    if meta:
+        reasons = meta.setdefault("reasons", [])
+        if len(values) != 4:
+            meta["ok"] = False
+            if "ordinary_income" not in reasons:
+                reasons.append("ordinary_income")
+        elif "ordinary_income" in reasons:
+            reasons.remove("ordinary_income")
+            meta["ok"] = not reasons
+
+
 def select_validated_eps(info):
     """Reject a reported EPS when net income per share strongly contradicts it."""
     reported = as_finite_number(info.get("trailingEps"))
@@ -6396,7 +6470,7 @@ def get_financial_data(code, include_history=True, *, evidence=None):
             if not hist_4y.empty and shares > 0:
                 avg_mc_4y = float((hist_4y['Close'].mean() * shares) / 100000000)
 
-            op_incomes, ord_incomes, net_incomes, buybacks, total_returns, per_history = [], [], [], [], [], []
+            op_incomes, net_incomes, buybacks, total_returns, per_history = [], [], [], [], []
             
             observations = []
             for date in cols:
@@ -6406,13 +6480,6 @@ def get_financial_data(code, include_history=True, *, evidence=None):
                         op = financials.loc[key, date]
                         break
                 if pd.notna(op): op_incomes.append(op)
-                
-                ord_inc = np.nan
-                for key in ['Pretax Income', 'Income Before Tax']:
-                    if key in financials.index and pd.notna(financials.loc[key, date]):
-                        ord_inc = financials.loc[key, date]
-                        break
-                if pd.notna(ord_inc): ord_incomes.append(ord_inc)
                 
                 net = np.nan
                 if 'Net Income' in financials.index and pd.notna(financials.loc['Net Income', date]):
@@ -6461,13 +6528,14 @@ def get_financial_data(code, include_history=True, *, evidence=None):
                 data["4年自社株買い比率_pct"] = round(avg_bb / avg_tr * 100, 1)
             
             if op_incomes: data["4年最低営業利益_億"] = round(float(min(op_incomes)) / 100000000, 1)
-            if ord_incomes: data["4年最低経常利益_億"] = round(float(min(ord_incomes)) / 100000000, 1)
             if evidence is not None:
                 periods = [x.date().isoformat() for x in cols]
                 checks = {
                     "four_periods": len(set(periods)) == 4,
+                    # 有報の系列を合流するまでは履歴を完備扱いにしない。
+                    "ordinary_income": False,
                     "cashflow": all(observations),
-                    "income": len(net_incomes) == len(op_incomes) == len(ord_incomes) == 4,
+                    "income": len(net_incomes) == len(op_incomes) == 4,
                     "per": len(per_history) == 4,
                     "price": not hist_10y.empty and shares > 0 and avg_mc_4y > 0,
                     "dividend": not divs.empty and len(yearly) == 11 and len(pct) == 10,
@@ -7706,6 +7774,7 @@ def main():
             
             # 不動産と有価証券データの取得
             re_doc_id = searcher.find_best_re_doc(code) if not args.bs_only else None
+            existing_doc = zip_bytes = None
             if re_doc_id:
                 re_sec_data = None
                 plan = getattr(args,"v5_plans",{}).get(code)
@@ -7722,11 +7791,7 @@ def main():
                         )
                 if re_sec_data is None:
                     sec_diag = {} if (args.debug_sec or args.debug_bs) else None
-                    zip_bytes = pool.get(re_doc_id, "note") if pool else (
-                        download_edinet_zip(re_doc_id)
-                        if sec_diag is not None
-                        else None
-                    )
+                    zip_bytes = pool.get(re_doc_id, "note") if pool else download_edinet_zip(re_doc_id)
                     if pool and zip_bytes is None:
                         print("[V5-ZIP] 注記の比較不可。未取得をゼロとして扱いません")
                         time.sleep(1)
@@ -7840,6 +7905,7 @@ def main():
 
             # 有価証券含み益のB/S照合ゲート（不動産には適用しない）
             if not args.bs_only:
+                apply_ordinary_income(combined_data, meta, re_doc_id, existing_doc, zip_bytes)
                 sec_gate = gate_securities_gain(
                     combined_data.get("有価証券_含み益_億", 0),
                     total_assets_oku=(
