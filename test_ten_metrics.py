@@ -87,3 +87,43 @@ def test_ifrs_graph():
     row, = t.collect(reports(1), lambda d: filing(d, "IFRS"), t.summary)
     assert t.display_values(row, {}) == {"税引前利益_億": -1, "自己資本比率_pct": 40,
                                        "BPS": 20, "DPS": 2, "発行済株式数": 1000000}
+
+
+def test_publish_upgrade_and_maintenance():
+    import ten_backfill as b
+    import ten_maintenance as m
+    db = MagicMock()
+    ref = db.collection.return_value.document.return_value
+    snap = ref.get.return_value
+    snap.id = "E12345"
+    snap.reference = ref
+    docs = [dict(r, edinetCode=snap.id, secCode="12340", withdrawalStatus="0",
+                 disclosureStatus="0", docTypeCode="120", xbrlFlag="1") for r in reports(2)]
+    snap.to_dict.return_value = {"applied": t.digest([1, "1234", docs[1:]])}
+    market = dict(unadjusted={"2025-12-31": 50}, close={"2025-12-31": 40}, shares=1, splits=[])
+    assert b.process(db, "1234", snap.id, docs[1:], filing, lambda _: market, True) == "保存"
+    batch = db.batch.return_value
+    state = batch.update.call_args_list[0].args[1]
+    version = batch.set.call_args_list[0].args[1]
+    assert state["periods"][0]["version"] == t.digest(version)
+    assert "docID" not in batch.update.call_args.args[1]["年次系列_json"]
+    db.collection.return_value.stream.return_value = [snap]
+    snap.to_dict.return_value = state
+    ref.collection.return_value.document.return_value.collection.return_value.document.return_value.get.return_value.to_dict.return_value = version.copy()
+    m.maintain(db, docs[:1], filing, lambda _: market)
+    series = json.loads(batch.update.call_args.args[1]["年次系列_json"])
+    assert series["2024-12-31"]["DPS"] == 2
+    assert series["2025-12-31"]["PER"] == 5
+    assert batch.commit.call_count == 2
+
+
+def test_market_columns():
+    import pandas as pd
+    ticker = MagicMock()
+    ticker.history.return_value = pd.DataFrame(
+        {"Adj Close": [75], "Close": [100], "Stock Splits": [0]},
+        index=pd.to_datetime(["2025-12-31"]))
+    market = t.market_snapshot(ticker, "2026-01-01")
+    ticker.history.assert_called_once_with(period="10y", auto_adjust=False)
+    assert market["close"] == {"2025-12-31": 75}
+    assert market["unadjusted"] == {"2025-12-31": 100}

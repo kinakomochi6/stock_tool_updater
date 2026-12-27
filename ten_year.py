@@ -294,7 +294,7 @@ def closing_price(row, market):
     end = date.fromisoformat(row["end"])
     for lag in range(8):
         day = (end-timedelta(days=lag)).isoformat()
-        price = market["unadjusted"].get(day)
+        price = market.get("unadjusted", {}).get(day)
         if price and isfinite(price) and price > 0:
             return day, Decimal(str(price))
     return None, None
