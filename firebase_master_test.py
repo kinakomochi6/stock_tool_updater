@@ -6201,6 +6201,7 @@ def annual_ordinary_incomes(payload):
 
 def apply_ordinary_income(data, meta, doc_id, existing, payload):
     """基準のない旧キャッシュは再利用しない。取得・解析失敗はキャッシュせず再試行する。"""
+    success = False
     cached = (existing or {}).get(ORDINARY_CACHE_FIELD)
     values = []
     basis = "欠測"
@@ -6210,6 +6211,7 @@ def apply_ordinary_income(data, meta, doc_id, existing, payload):
             and len(series) <= 4 and all(isinstance(v, (float, int)) and np.isfinite(v)
                                          for v in series)):
         basis, values = cached["basis"], series
+        success = True
     elif doc_id:
         try:
             if payload is None:
@@ -6219,10 +6221,15 @@ def apply_ordinary_income(data, meta, doc_id, existing, payload):
             print(f" -> [経常利益] {doc_id} 取得・解析失敗: {exc}")
         else:
             data[ORDINARY_CACHE_FIELD] = {"doc_id": doc_id, "basis": basis, "yen": values}
+            success = True
 
     # 他の年次最小値と同じく、欠測期を除外し全欠測は初期値0。
     data["4年最低経常利益_基準"] = basis
     data["4年最低経常利益_億"] = round(min(values) / 100000000, 1) if values else 0
+    if success:
+        series_oku = [round(v / 100000000, 1) for v in values]
+        print(f" -> [経常利益] {doc_id} 基準={basis} 系列(億円)={series_oku} "
+              f"最低値={data['4年最低経常利益_億']}億円")
     if meta:
         reasons = meta.setdefault("reasons", [])
         if len(values) != 4:
