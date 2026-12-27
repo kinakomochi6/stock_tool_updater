@@ -75,3 +75,27 @@ def test_empty_plan_cannot_start_worker(tmp_path, monkeypatch):
     path.write_text(json.dumps(dict(run="r", work=[])))
     with pytest.raises(ValueError):
         nightly.load_plan(path)
+
+
+def test_sunday_window_and_operator_switch():
+    sunday = dt.date(2026, 12, 27)
+    assert nightly.weekly_mode(sunday, "schedule", "") == (True, True)
+    assert nightly.weekly_mode(sunday, "schedule", "false") == (True, False)
+    assert nightly.weekly_mode(sunday, "workflow_dispatch", "true") == (False, False)
+    assert nightly.weekly_mode(sunday + dt.timedelta(days=1), "schedule", "") == (False, False)
+    result = nightly.compare_window({"old": "x", "past": "a", "same": "s"},
+                                    {"past": "b", "new": "n", "same": "s"})
+    assert result == dict(baseline=True, compared=2, changed=["past"], new_days=["new"])
+
+
+def test_weekly_full_includes_skips_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "run")
+    monkeypatch.setenv("WEEKLY_FULL", "true")
+    days = {dt.date.today() - dt.timedelta(days=i): [] for i in range(366)}
+    path = tmp_path / "plan"
+    selections = {c: dict(bs=None, note=None) for c in ("a", "b")}
+    nightly.save_plan(path, selections, {}, SimpleNamespace(v5_days=days),
+                      selections, {}, dict(bs="1", note="1"), {"a": {}}, {})
+    plan = nightly.load_plan(path)
+    assert plan["work"] == ["a", "b"]
+    assert list(plan["queue"]) == ["a"]

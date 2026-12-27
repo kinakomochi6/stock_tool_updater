@@ -20,16 +20,30 @@ def output(**values):
                 print(f"{key}={value}", file=stream)
 
 
+def weekly_mode(today, event, enabled):
+    sunday = event == "schedule" and today.weekday() == 6
+    return sunday, sunday and enabled != "false"
+
+
+def compare_window(previous, current):
+    overlap = previous.keys() & current.keys()
+    return dict(baseline=bool(previous), compared=len(overlap),
+                changed=sorted(day for day in overlap if previous[day] != current[day]),
+                new_days=sorted(current.keys() - previous.keys()))
+
+
 def index(fetch, today, directory):
+    hashes = {}
     directory.mkdir()
     for offset in range(1, 367):
         day = today - dt.timedelta(days=offset)
         raw, error = fetch(day.isoformat())
         if raw is None:
             raise RuntimeError(f"EDINET {day}: {error}")
-        checked(day, raw)
+        hashes[day.isoformat()] = fingerprint(checked(day, raw))
         (directory / f"{day}.json").write_text(json.dumps(raw, ensure_ascii=False))
         time.sleep(0.3)
+    return hashes
 
 
 def snapshot_id(searcher):
@@ -126,7 +140,19 @@ if __name__ == "__main__":
 
     if sys.argv[1] == "index":
         today = dt.datetime.now(ZoneInfo("Asia/Tokyo")).date()
-        index(app.fetch_edinet_day_json, today, Path("snapshot"))
+        weekly, full = weekly_mode(today, os.environ["GITHUB_EVENT_NAME"],
+                                   os.getenv("WEEKLY_FULL_ENABLED"))
+        hashes = index(app.fetch_edinet_day_json, today, Path("snapshot"))
+        if weekly:
+            path = Path("weekly-hashes.json")
+            previous = json.loads(path.read_text()) if path.exists() else {}
+            report = compare_window(previous, hashes)
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+                print("Weekly EDINET comparison", json.dumps(report), sep="\n", file=stream)
+            if not report["compared"]:
+                print("::warning::No overlapping weekly baseline. Checking registry only.")
+            path.write_text(json.dumps(hashes))
+        output(weekly=str(weekly).lower(), full=str(full).lower())
     elif sys.argv[1] == "audit":
         audit(app.initialize_firebase())
     else:

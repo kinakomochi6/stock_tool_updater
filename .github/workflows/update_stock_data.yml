@@ -152,6 +152,8 @@ jobs:
   index_once:
     needs: route
     if: needs.route.outputs.mode == 'incremental'
+    outputs:
+      full: ${{ steps.index.outputs.full }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -159,9 +161,22 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
-      - run: python nightly.py index
+      - uses: actions/cache/restore@v4
+        if: github.event_name == 'schedule'
+        with:
+          path: weekly-hashes.json
+          key: edinet-week-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: edinet-week-
+      - id: index
+        run: python nightly.py index
         env:
+          WEEKLY_FULL_ENABLED: ${{ vars.WEEKLY_FULL_ENABLED }}
           EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      - uses: actions/cache/save@v4
+        if: steps.index.outputs.weekly == 'true'
+        with:
+          path: weekly-hashes.json
+          key: edinet-week-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: delta-days-scheduled
@@ -187,6 +202,7 @@ jobs:
       - id: plan
         run: python firebase_master_test.py --dry-run --incremental --index-snapshot snapshot --save-plan plan.json
         env:
+          WEEKLY_FULL: ${{ needs.index_once.outputs.full }}
           EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
       - uses: actions/upload-artifact@v4
