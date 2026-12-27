@@ -5,6 +5,7 @@ from hashlib import sha256
 from io import BytesIO
 from math import isfinite
 import json
+import re
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -61,11 +62,28 @@ def annual_candidates(basis, key, taxonomy, tag, age):
     elif age < 2:
         yield "pl", taxonomy, tag
 
+    # Exact stems exclude segment revenue, costs and adjusted/core profit.
+    stems = (("Revenue", "Revenues", "NetSales", "OperatingRevenue") if key == "sales"
+             else ("OperatingProfitLoss", "OperatingProfit", "OperatingIncome", "OperatingIncomeLoss"))
+    for suffix in ("KeyFinancialData", "SummaryOfBusinessResults"):
+        for stem in stems:
+            for marker in (("IFRS", "") if basis == "IFRS" else ("",)):
+                yield "extension", None, stem+marker+suffix
 
-def annual_matches(index, ctx, candidates):
+
+ASR = re.compile(r"/jpcrp/030000/asr/[^/]+/(E[0-9]{5})(?:-|/|$)")
+
+
+def annual_matches(index, ctx, candidates, issuer):
     for source, taxonomy, name in candidates:
         for f in index.get((ctx, name), ()):
-            if f.get("unitRef") == "JPY" and "/"+taxonomy+"/" in f.tag and "/030000/asr/" not in f.tag:
+            if f.get("unitRef") != "JPY":
+                continue
+            if taxonomy is None:
+                match = ASR.search(f.tag.split("}")[0])
+                if match and match[1] == issuer:
+                    yield source, f
+            elif "/"+taxonomy+"/" in f.tag and "/030000/asr/" not in f.tag:
                 yield source, f
 
 
@@ -93,8 +111,8 @@ def collect(reports, download, selectors, offsets=(0, 5)):
             prefix = f"Prior{i}Year" if i else "CurrentYear"
             for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
                 # Preserve the original cross-report checks for the three aggregate inputs.
-                extra_summary = depth == 5 and key not in ("income", "ordinary", "eps")
-                if i >= depth or (extra_summary and key != "sales" and offset not in (0, 5)):
+                extra_summary = depth == 5 and key not in ("income", "ordinary", "eps", "sales", "operating")
+                if i >= depth or (extra_summary and offset not in (0, 5)):
                     continue
                 instant = key in INSTANT
                 ctx = prefix + ("Instant" if instant else "Duration")
@@ -121,8 +139,10 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                 source = None
                 if key in ("sales", "operating"):
                     candidates = annual_candidates(basis, key, taxonomy, tag, i)
-                    selected = list(annual_matches(index, ctx, candidates))
+                    selected = list(annual_matches(index, ctx, candidates, chain[offset]["edinetCode"]))
                     matches = [f for _, f in selected]
+                    if len(selected) > 1:
+                        print("[年次候補]", doc, ctx, key, [(s, f.tag, f.text) for s, f in selected])
                     if selected:
                         source = selected[0][0]
                         tag = matches[0].tag.split("}")[-1]
@@ -157,7 +177,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                 previous = row["facts"].get(key)
                 if previous and Decimal(previous["value"]) != value:
                     row["issues"].setdefault(key, "conflicting reports")
-                else:
+                elif not (previous and source == "extension" and previous.get("source") != "extension"):
                     row["facts"][key] = fact
             print("[十年系列]", doc, basis, scope, row["end"], row["facts"], row["issues"])
     return rows
@@ -269,7 +289,7 @@ def statements(basis, scope):
     if basis in tags:
         taxonomy, operating, buy, dividend = tags[basis]
         for key, tag in dict(operating=operating, buy=buy, dividend=dividend).items():
-            fields[key] = (taxonomy, tag, "JPY", 2)
+            fields[key] = (taxonomy, tag, "JPY", 5 if key == "operating" else 2)
     return fields
 
 

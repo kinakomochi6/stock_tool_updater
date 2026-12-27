@@ -26,3 +26,34 @@ def test_sales_conflict():
     assert "sales" in first["issues"]
     assert "sales" not in t.effective_values(first)
     assert second["facts"]["sales"]["source"] == "summary"
+
+
+ASR = "jpcrp/030000/asr/001/E12345-000"
+
+
+def series(n, tags):
+    docs = [dict(r, edinetCode="E12345") for r in reports(n)]
+    return t.annual_series(docs, lambda d: package(d, tags(d), "IFRS"))
+
+
+def test_extension_filters_and_prior_year():
+    tags = [(ASR, "OperatingProfitIFRSKeyFinancialData", "JPY", [12]*5),
+            (ASR, "RevenuesIFRSSummaryOfBusinessResults", "JPY", [40]*5),
+            (ASR, "OperatingIncomeKeyFinancialData", "pure", [90]*5),
+            (ASR.replace("12345", "54321"), "RevenueIFRSKeyFinancialData", "JPY", [90]*5)]
+    for stem in ("CostOfRevenue", "IntersegmentRevenue", "CoreOperatingIncome", "BusinessProfit"):
+        tags.append((ASR, stem+"IFRSKeyFinancialData", "JPY", [90]*5))
+    row = series(5, lambda d: tags if d == "2025" else [])[-1]
+    assert t.effective_values(row) == {"sales": 40, "operating": 12}
+    assert row["facts"]["operating"]["source"] == "extension"
+
+
+def test_extension_conflicts_and_priority():
+    ext = (ASR, "OperatingProfitLossIFRSSummaryOfBusinessResults", "JPY", [10]*5)
+    pl = ("jpigp", "OperatingProfitLossIFRS", "JPY", [10, 11])
+    rows = series(4, lambda d: [pl, ext] if d == "2025" else [pl])
+    assert rows[0]["facts"]["operating"]["source"] == "pl"
+    assert rows[2]["facts"]["operating"]["source"] == "pl"
+    assert rows[1]["issues"]["operating"] == "invalid or conflicting facts"
+    assert rows[3]["issues"]["operating"] == "conflicting reports"
+    assert t.operations(rows)["10年最低営業利益_億_年数"] == 2
