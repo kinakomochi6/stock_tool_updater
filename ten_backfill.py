@@ -45,7 +45,10 @@ def index_days(db, days, fetch, apply):
 
 
 def select(docs, code, mapping):
-    issuer, = mapping[code]
+    issuers = mapping.get(code, ())
+    if len(issuers) != 1:
+        raise ValueError(f"expected one EDINET issuer for {code}, got {sorted(issuers)}")
+    issuer, = issuers
     if not re.fullmatch(r"E[0-9]{5}", issuer):
         raise ValueError("issuer")
     selected = {}
@@ -53,12 +56,34 @@ def select(docs, code, mapping):
         sec = (r.get("secCode") or "")[:4]
         if sec != code and r["edinetCode"] != issuer:
             continue
-        if (r["edinetCode"] != issuer or (sec and sec != code)
-                or str(r["docTypeCode"]) != "120" or str(r["xbrlFlag"]) != "1"
-                or str(r["withdrawalStatus"]) != "0" or str(r["disclosureStatus"]) not in ("0", "3")
-                or r["docID"] in selected):
-            raise ValueError("identity, correction or disclosure requires review")
-        selected[r["docID"]] = r
+        doc = r.get("docID")
+        if r["edinetCode"] != issuer or (sec and sec != code):
+            raise ValueError(f"issuer mismatch: {doc} {sec} {r['edinetCode']}")
+        if not doc or doc in selected:
+            raise ValueError(f"missing or duplicate document requires review: {doc}")
+        if str(r["withdrawalStatus"]) != "0" or str(r["disclosureStatus"]) not in ("0", "3"):
+            raise ValueError(f"disclosure requires review: {doc}")
+        selected[doc] = r
+
+    # A correction can be partial. Never use the original or bridge a corrected period.
+    cutoff = ""
+    for doc, r in selected.items():
+        if str(r["docTypeCode"]) == "120":
+            if str(r["xbrlFlag"]) != "1":
+                raise ValueError(f"missing annual XBRL: {doc}")
+            continue
+        parent = selected.get(r.get("parentDocID"))
+        end = r.get("periodEnd") or (parent and parent["periodEnd"])
+        if (str(r["docTypeCode"]) != "130" or not end
+                or (parent and parent["periodEnd"] != end)):
+            raise ValueError(f"correction requires review: {doc}")
+        cutoff = max(cutoff, datetime.strptime(end, "%Y-%m-%d").date().isoformat())
+    if cutoff:
+        print(f"{code} 訂正対象 {cutoff} 以前を除外")
+        selected = {k: r for k, r in selected.items()
+                    if str(r["docTypeCode"]) == "120" and r["periodEnd"] > cutoff}
+        if not selected:
+            raise ValueError(f"latest correction requires review: {cutoff}")
     if not selected:
         raise ValueError("no annual reports")
     return issuer, sorted(selected.values(), key=lambda r: r["periodEnd"], reverse=True)

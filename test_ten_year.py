@@ -156,3 +156,19 @@ def test_failure_status(monkeypatch, capsys):
     with pytest.raises(RuntimeError, match="1234"):
         b.main()
     assert "1234 保留 ValueError: no annual reports" in capsys.readouterr().out
+
+
+def test_correction_limits_contiguous_history():
+    import ten_backfill as b
+    docs = [dict(r, edinetCode="E12345", secCode="12340", withdrawalStatus="0",
+                 disclosureStatus="0", docTypeCode="120", xbrlFlag="1") for r in reports()]
+    correction = dict(docs[3], docID="amend", docTypeCode="130", parentDocID="2022",
+                      periodEnd=None, xbrlFlag="0")
+    def choose(item):
+        return b.select(b.annual_docs([item, *docs]), "1234", {"1234": {"E12345"}})[1]
+    assert [r["docID"] for r in choose(correction)] == ["2025", "2024", "2023"]
+    for parent in ("2025", "unknown"):
+        with pytest.raises(ValueError, match="review"):
+            choose(dict(correction, parentDocID=parent))
+    with pytest.raises(ValueError, match="mismatch"):
+        choose(dict(correction, edinetCode="E54321"))
