@@ -240,3 +240,25 @@ def test_summary_without_compatible_statement_does_not_imply_zero():
                            else package(d, basis="IFRS"))
     assert t.operations(rows)["10年平均自社株買い_億_年数"] == 2
     assert "自社株買い_億" not in t.display_values(rows[2], {})
+
+
+def test_ifrs_loss_and_conflicting_pretax_have_independent_denominators():
+    def download(doc):
+        income = [-326865000000, 10, 20, 30, 40, 50]
+        pretax = [60, 50, 40, 30, 20, 10]
+        offset = 2025-int(doc)
+        if offset == 2:
+            pretax[2] = -1
+        return package(doc, [
+            ("jpcrp", "ProfitLossAttributableToOwnersOfParentIFRSSummaryOfBusinessResults",
+             "JPY", income[offset:offset+5]),
+            ("jpcrp", "ProfitLossBeforeTaxIFRSSummaryOfBusinessResults",
+             "JPY", pretax[offset:offset+5])], "IFRS")
+
+    rows = t.annual_series(reports(6), download)
+    assert rows[2]["issues"]["ordinary"] == "conflicting reports"
+    out = t.earnings(rows)
+    assert out["10年赤字率_pct_年数"] == 6
+    assert out["10年赤字率_pct"] == pytest.approx(100/6)
+    assert out["10年最低経常利益_億_年数"] == 5
+    assert out["10年最低経常利益_億"] == 10/10**8
