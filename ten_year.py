@@ -42,7 +42,7 @@ def read_report(payload):
     basis = dei["AccountingStandardsDEI"]
     scope = {"true": "group", "1": "group", "false": "solo", "0": "solo"}[
         dei["WhetherConsolidatedFinancialStatementsArePreparedDEI"]]
-    contexts = {c.attrib["id"]: (c.findtext(".//{*}startDate"), c.findtext(".//{*}endDate"))
+    contexts = {c.attrib["id"]: (c.findtext(".//{*}startDate"), c.findtext(".//{*}endDate") or c.findtext(".//{*}instant"))
                 for c in root.findall("{*}context")}
     return basis, scope, contexts, root
 
@@ -62,30 +62,46 @@ def collect(reports, download, selectors, offsets=(0, 5)):
         if (basis, scope) != (rows[0]["basis"], rows[0]["scope"]):
             rows[offset]["issues"][doc] = "basis/scope change"
             continue
+        index = {}
+        for f in root:
+            if (f.text and f.get("contextRef") and
+                    f.get("{http://www.w3.org/2001/XMLSchema-instance}nil") not in ("true", "1")):
+                index.setdefault((f.get("contextRef"), f.tag.split("}")[-1]), []).append(f)
         for i, row in enumerate(rows[offset:offset+5]):
-            ctx = f"Prior{i}YearDuration" if i else "CurrentYearDuration"
-            if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
-                ctx += "_NonConsolidatedMember"
-            if contexts.get(ctx) != (row["start"], row["end"]):
-                row["issues"][doc] = "missing or mismatched period"
-                continue
+            prefix = f"Prior{i}Year" if i else "CurrentYear"
             for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
-                if i >= depth:
+                if i >= depth or (depth == 5 and offset not in (0, 5)):
                     continue
-                values = {Decimal(f.text.strip()) for f in root
-                          if f.get("contextRef") == ctx and f.get("unitRef") == unit
-                          and f.tag.endswith("}"+tag) and "/"+taxonomy+"/" in f.tag
-                          and f.text and f.get("{http://www.w3.org/2001/XMLSchema-instance}nil")
-                          not in ("true", "1")}
+                instant = key in INSTANT
+                ctx = prefix + ("Instant" if instant else "Duration")
+                solo = ctx+"_NonConsolidatedMember"
+                if (scope == "solo" and solo in contexts) or (scope == "group" and key in PARENT):
+                    ctx = solo
+                expected = (None if instant else row["start"], row["end"])
+                if contexts.get(ctx) != expected:
+                    if key not in row["facts"]:
+                        row["issues"].setdefault(key, "missing or mismatched period")
+                    continue
+                if row["issues"].get(key) == "missing or mismatched period":
+                    del row["issues"][key]
+                matches = [f for f in index.get((ctx, tag), ())
+                           if "/"+taxonomy+"/" in f.tag and
+                           (f.get("unitRef") == unit or
+                            (key == "employees" and f.get("unitRef") == "pure"))]
+                try:
+                    values = {Decimal(f.text.strip()) for f in matches}
+                except ArithmeticError:
+                    row["issues"][key] = "invalid number"
+                    continue
                 if not values:
                     continue
                 value = next(iter(values))
                 if (len(values) != 1 or not value.is_finite() or
-                        (unit == "JPY" and value != value.to_integral_value())):
+                        (unit in ("JPY", "shares", "employees") and value != value.to_integral_value())):
                     row["issues"][key] = "invalid or conflicting facts"
                     continue
-                amount = int(value) if unit == "JPY" else str(value)
-                fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=unit,
+                amount = int(value) if unit in ("JPY", "shares", "employees") else str(value)
+                fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=matches[0].get("unitRef"),
                             sha256=checksum)
                 previous = row["facts"].get(key)
                 if previous and Decimal(previous["value"]) != value:
@@ -117,9 +133,34 @@ def summary(basis, scope):
         eps = "BasicEarningsLossPerShareIFRS"
     else:
         return {}
-    return {key: ("jpcrp", tag+"SummaryOfBusinessResults",
-                  "JPYPerShares" if key == "eps" else "JPY", 5)
-            for key, tag in dict(income=income, ordinary=ordinary, eps=eps).items()}
+    ifrs = basis == "IFRS"
+    suffix = "IFRS" if ifrs else ""
+    tags = dict(income=income, ordinary=ordinary, eps=eps,
+                diluted="DilutedEarningsLossPerShareIFRS" if ifrs else "DilutedEarningsPerShare",
+                bps="EquityToAssetRatioIFRS" if ifrs else "NetAssetsPerShare",
+                equity_ratio="RatioOfOwnersEquityToGrossAssetsIFRS" if ifrs else "EquityToAssetRatio",
+                roe="RateOfReturnOnEquity"+suffix, reported_per="PriceEarningsRatio"+suffix,
+                sales="RevenueIFRS" if ifrs else "NetSales",
+                comprehensive="ComprehensiveIncome"+suffix, assets="TotalAssets"+suffix,
+                equity="TotalEquityIFRS" if ifrs else "NetAssets",
+                cash="CashAndCashEquivalents"+suffix, employees="NumberOfEmployees",
+                dps="DividendPaidPerShare", interim="InterimDividendPaidPerShare",
+                payout="PayoutRatio", capital="CapitalStock", shares="TotalNumberOfIssuedShares")
+    if ifrs:
+        tags["owners"] = "EquityAttributableToOwnersOfParentIFRS"
+    for activity in ("Operating", "Investing", "Financing"):
+        prefix = "CashFlowsFromUsedIn" if ifrs else "NetCashProvidedByUsedIn"
+        tags[activity.lower()+"_cf"] = prefix+activity+"Activities"+suffix
+    return {key: ("jpcrp", tag+"SummaryOfBusinessResults", UNITS.get(key, "JPY"), 5)
+            for key, tag in tags.items()}
+
+
+PARENT = {"dps", "interim", "payout", "capital", "shares"}
+INSTANT = {"assets", "equity", "owners", "cash", "bps", "equity_ratio",
+           "employees", "capital", "shares"}
+UNITS = {**dict.fromkeys(("eps", "bps", "diluted", "dps", "interim"), "JPYPerShares"),
+         **dict.fromkeys(("roe", "equity_ratio", "reported_per", "payout"), "pure"),
+         "shares": "shares", "employees": "employees"}
 
 
 def observed(rows, *keys):
@@ -166,7 +207,7 @@ def annual_series(reports, download):
     # Cover two five-period blocks, sharing the overlap at T-5.
     rows = collect(reports, download, statements, (0, 2, 4, 5, 7, 9))
     for row in rows:
-        for key in ("income", "ordinary", "eps", "operating", "buy", "dividend"):
+        for key in statements(row["basis"], row["scope"]):
             if key not in row["facts"]:
                 row["issues"].setdefault(key, "missing")
     return rows
