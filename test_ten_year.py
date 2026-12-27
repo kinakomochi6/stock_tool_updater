@@ -82,3 +82,45 @@ def test_prices():
     out = t.market_metrics(rows, dict(market, shares=0, splits=["2025-01-02"]))
     assert out["10年平均PER_赤字除"] is None
     assert out["10年平均還元利回り_pct"] is None
+
+
+def test_resume_and_write_boundary():
+    import ten_backfill as b
+    db = MagicMock()
+    snap = db.collection.return_value.document.return_value.get.return_value
+    snap.to_dict.return_value = None
+    snap.exists = False
+    docs = reports(1)
+    args = (db, "1234", "E", docs,
+            lambda d: package(d, [("jppfs", "OperatingIncome", "JPY", [0])]),
+            lambda _: dict(close={"2025-01-01": 1}, shares=1, splits=[]))
+    assert b.process(*args) == "試算"
+    db.batch.assert_not_called()
+    assert b.process(*args, apply=True) == "保存"
+    batch = db.batch.return_value
+    batch.commit.assert_called_once()
+    assert set(batch.update.call_args.args[1]) == set(b.FIELDS["ten_year"])
+    snap.to_dict.return_value = {"applied": b.signature("1234", docs)}
+    assert b.process(*args, apply=True) == "処理済み"
+    batch.commit.assert_called_once()
+
+
+def test_correction_quarantined():
+    import ten_backfill as b
+    with pytest.raises(ValueError, match="review"):
+        b.select([dict(edinetCode="E12345", docTypeCode="130")], "1234", {"1234": {"E12345"}})
+
+
+def test_day_resume(monkeypatch):
+    import ten_backfill as b
+    monkeypatch.setattr(b.time, "sleep", lambda _: None)
+    db = MagicMock()
+    day = t.date(2025, 1, 1)
+    with pytest.raises(RuntimeError):
+        b.index_days(db, [day], lambda _: (None, "failure"), True)
+    ref = db.collection.return_value.document.return_value
+    ref.set.assert_called_once_with({"status": "failed"})
+    raw = dict(metadata=dict(status="200", parameter=dict(date=str(day), type=2),
+                             resultset=dict(count=0)), results=[])
+    assert b.index_days(db, [day], lambda _: (raw, ""), True) == []
+    assert ref.set.call_args.args[0]["status"] == "empty"

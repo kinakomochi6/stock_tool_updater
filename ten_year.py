@@ -54,6 +54,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
             continue
         doc = chain[offset]["docID"]
         payload = download(doc)
+        checksum = sha256(payload).hexdigest()
         basis, scope, contexts, root = read_report(payload)
         if offset == 0:
             for row in rows:
@@ -85,7 +86,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                     continue
                 amount = int(value) if unit == "JPY" else str(value)
                 fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=unit,
-                            sha256=sha256(payload).hexdigest())
+                            sha256=checksum)
                 previous = row["facts"].get(key)
                 if previous and Decimal(previous["value"]) != value:
                     row["issues"][key] = "conflicting reports"
