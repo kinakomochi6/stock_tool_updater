@@ -48,3 +48,22 @@ def test_earnings(basis, label):
     assert rows[0]["facts"]["eps"]["value"] == "1.25"
     from history_v5 import partition
     assert partition(out)["ten_year"] == out
+
+
+def test_comparatives():
+    def fetch(doc):
+        return package(doc, [
+            ("jppfs", "OperatingRevenue", "JPY", [100, 200]),
+            ("jppfs", "PurchaseOfTreasuryStockFinCF", "JPY",
+             [0 if doc == "2020" else -100000000, -100000000]),
+            ("jppfs", "CashDividendsPaidFinCF", "JPY", [-300000000])])
+    download = MagicMock(side_effect=fetch)
+    rows = t.annual_series(reports(), download)
+    assert download.call_count == 6
+    assert rows[5]["issues"]["buy"] == "conflicting reports"
+    out = t.operations(rows)
+    assert out["10年最低営業利益_億"] is None
+    assert out["10年平均自社株買い_億_年数"] == 9
+    assert out["10年平均総還元額_億_年数"] == 5
+    assert out["10年平均総還元額_億"] == 4
+    assert out["10年自社株買い比率_pct"] == 25

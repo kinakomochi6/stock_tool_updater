@@ -144,3 +144,46 @@ def earnings(rows):
         {"Japan GAAP": "経常利益", "IFRS": "税引前利益(IFRS)"}[rows[0]["basis"]]
         if values else "欠測")
     return out
+
+
+def statements(basis, scope):
+    tags = {
+        "Japan GAAP": ("jppfs", "OperatingIncome", "PurchaseOfTreasuryStockFinCF",
+                       "CashDividendsPaidFinCF"),
+        "IFRS": ("jpigp", "OperatingProfitLossIFRS", "PurchaseOfTreasurySharesFinCFIFRS",
+                 "DividendsPaidFinCFIFRS"),
+    }
+    fields = summary(basis, scope)
+    if basis in tags:
+        taxonomy, operating, buy, dividend = tags[basis]
+        for key, tag in dict(operating=operating, buy=buy, dividend=dividend).items():
+            fields[key] = (taxonomy, tag, "JPY", 2)
+    return fields
+
+
+def annual_series(reports, download):
+    # Cover two five-period blocks, sharing the overlap at T-5.
+    rows = collect(reports, download, statements, (0, 2, 4, 5, 7, 9))
+    for row in rows:
+        for key in ("income", "ordinary", "eps", "operating", "buy", "dividend"):
+            if key not in row["facts"]:
+                row["issues"].setdefault(key, "missing")
+    return rows
+
+
+def payouts(rows):
+    return [(end, abs(q), abs(q)+abs(h)) for end, q, h in observed(rows, "buy", "dividend")]
+
+
+def operations(rows):
+    out = {}
+    record(out, "10年最低営業利益_億", list(observed(rows, "operating")),
+           lambda v: min(x for _, x in v)/10**8)
+    record(out, "10年平均自社株買い_億", list(observed(rows, "buy")),
+           lambda v: sum(abs(q) for _, q in v)/len(v)/10**8)
+    paired = payouts(rows)
+    record(out, "10年平均総還元額_億", paired,
+           lambda v: sum(total for _, _, total in v)/len(v)/10**8)
+    record(out, "10年自社株買い比率_pct", paired,
+           lambda v: 100*sum(q for _, q, _ in v)/total if (total := sum(x for _, _, x in v)) else None)
+    return out
