@@ -87,6 +87,12 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                     continue
                 if row["issues"].get(key) == "missing or mismatched period":
                     del row["issues"][key]
+                if taxonomy == "jpigp":
+                    for alias in IFRS_ALTERNATIVES.get(key, ()):
+                        if any("/jpigp/" in f.tag and f.get("unitRef") == unit
+                               for f in index.get((ctx, alias), ())):
+                            tag = alias
+                            break
                 matches = [f for f in index.get((ctx, tag), ())
                            if "/"+taxonomy+"/" in f.tag and
                            (f.get("unitRef") == unit or
@@ -115,7 +121,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 2
+EXTRACTOR = 3
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -194,11 +200,16 @@ def earnings(rows):
     return out
 
 
+IFRS_ALTERNATIVES = {
+    "dividend": ("DividendsPaidToOwnersOfParentFinCFIFRS",),
+}
+
+
 def statements(basis, scope):
     tags = {
         "Japan GAAP": ("jppfs", "OperatingIncome", "PurchaseOfTreasuryStockFinCF",
                        "CashDividendsPaidFinCF"),
-        "IFRS": ("jpigp", "OperatingProfitLossIFRS", "PurchaseOfTreasurySharesFinCFIFRS",
+        "IFRS": ("jpigp", "OperatingProfitLossIFRS", "PaymentsForPurchaseOfTreasurySharesFinCFIFRS",
                  "DividendsPaidFinCFIFRS"),
     }
     fields = summary(basis, scope)

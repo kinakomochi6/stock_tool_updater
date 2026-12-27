@@ -172,3 +172,16 @@ def test_correction_limits_contiguous_history():
             choose(dict(correction, parentDocID=parent))
     with pytest.raises(ValueError, match="mismatch"):
         choose(dict(correction, edinetCode="E54321"))
+
+
+def test_ifrs_financing_cash_flows():
+    tags = [
+        ("jpigp", "PaymentsForPurchaseOfTreasurySharesFinCFIFRS", "JPY", [-100000000]),
+        ("jpigp", "NetDecreaseIncreaseInTreasurySharesFinCFIFRS", "JPY", [-2, -2]),
+        ("jpigp", "DividendsPaidFinCFIFRS", "JPY", [-400000000, -1]),
+        ("jpigp", "DividendsPaidToOwnersOfParentFinCFIFRS", "JPY", [-300000000]),
+        ("jpigp", "DividendsPaidToNonControllingInterestsFinCFIFRS", "JPY", [-100000000])]
+    rows = t.annual_series(reports(2), lambda d: package(d, tags, "IFRS"))
+    assert t.operations(rows)["10年平均総還元額_億"] == 4
+    assert rows[1]["facts"]["dividend"]["value"] == -1
+    assert "buy" not in rows[1]["facts"]
