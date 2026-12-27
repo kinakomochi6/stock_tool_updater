@@ -57,3 +57,33 @@ def test_two_filings(solo):
         assert facts["shares"]["value"] == 1000000
         assert facts["dps"]["value"] == "2"
         assert facts["reported_per"]["value"] == "88"
+
+
+def test_graph():
+    rows = t.collect(reports(), filing, t.summary)
+    rows[0]["facts"].update(buy={"value": -1000000}, dividend={"value": -3000000})
+    market = dict(unadjusted={"2026-01-01": 200, "2025-12-30": 100, "2024-12-23": 10},
+                  splits=[], shares=999, close={"2025-12-30": 75})
+    series = json.loads(t.display_json(rows, market))
+    assert list(series) == sorted(r["end"] for r in rows)
+    assert "株価" not in series["2024-12-31"]
+    assert series["2025-12-31"] == {
+        "株価": 100, "PER": 10, "PBR": 2, "配当利回り_pct": 2, "EPS": 10, "BPS": 50,
+        "DPS": 2, "ROE_pct": 12.5, "発行済株式数": 1000000, "時価総額_億": 1,
+        "総資産_億": 5, "負債_億": 2, "純資産_億": 3, "自社株買い_億": .01,
+        "配当支払額_億": .03, "総還元額_億": .04, "自社株買い比率_pct": 25,
+        "自社株買い利回り_pct": 1, "還元利回り_pct": 4}
+    for splits in (None, ["2026-01-01"]):
+        assert "株価" not in t.display_values(rows[0], dict(market, splits=splits))
+    rows[0]["issues"]["bps"] = "conflict"
+    rows[0]["facts"].update(eps={"value": -1}, dps={"value": 0})
+    result = t.display_values(rows[0], market)
+    assert result["配当利回り_pct"] == 0
+    assert not {"PBR", "BPS", "PER"} & result.keys()
+    assert t.display_values(dict(rows[0], normal=False), market) == {}
+
+
+def test_ifrs_graph():
+    row, = t.collect(reports(1), lambda d: filing(d, "IFRS"), t.summary)
+    assert t.display_values(row, {}) == {"税引前利益_億": -1, "自己資本比率_pct": 40,
+                                       "BPS": 20, "DPS": 2, "発行済株式数": 1000000}

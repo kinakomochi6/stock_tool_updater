@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
+from math import isfinite
 import json
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -112,11 +113,14 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
+EXTRACTOR = 2
+
+
 def stage_periods(batch, issuer_ref, rows):
     for row in rows:
         key = "_".join(row[k] for k in ("start", "end", "scope", "basis"))
         period = issuer_ref.collection("periods").document(key)
-        version = dict(row, extractor=1)
+        version = dict(row, extractor=EXTRACTOR)
         vid = digest(version)
         batch.set(period.collection("versions").document(vid), version)
         batch.set(period, {"selected": vid})
@@ -232,15 +236,19 @@ def operations(rows):
 
 
 def market_snapshot(ticker, as_of):
-    history = ticker.history(period="10y")
+    history = ticker.history(period="10y", auto_adjust=False)
     if history.empty:
         raise ValueError("empty market history")
+
+    def prices(column):
+        return {d.date().isoformat(): float(x) for d, x in history[column].dropna().items()
+                if isfinite(x) and x > 0}
+
     return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
-                close={d.date().isoformat(): float(x) for d, x in history["Close"].dropna().items()
-                       if x > 0},
+                close=prices("Adj Close"), unadjusted=prices("Close"),
                 splits=([d.date().isoformat() for d, x in history["Stock Splits"].items() if x]
                         if "Stock Splits" in history else None),
-                source="yfinance history(10y) Close")
+                source="yfinance history(10y) Adj Close and Close")
 
 
 def market_metrics(rows, market):
@@ -265,3 +273,79 @@ def market_metrics(rows, market):
         valid = [(end, x) for end, x in amounts if cap > 0 and end[:4] in prices]
         record(out, name, valid, lambda v: 100*sum(x for _, x in v)/len(v)/cap)
     return out
+
+
+LABELS = {
+    "income": "純利益_億", "eps": "EPS", "diluted": "希薄化後EPS", "bps": "BPS",
+    "dps": "DPS", "interim": "中間配当", "payout": "配当性向_pct", "roe": "ROE_pct",
+    "equity_ratio": "自己資本比率_pct", "sales": "売上高_億", "comprehensive": "包括利益_億",
+    "assets": "総資産_億", "equity": "純資産_億", "owners": "親会社所有者帰属持分_億",
+    "operating_cf": "営業CF_億", "investing_cf": "投資CF_億", "financing_cf": "財務CF_億",
+    "cash": "現金同等物_億", "capital": "資本金_億", "shares": "発行済株式数",
+    "employees": "従業員数", "operating": "営業利益_億", "buy": "自社株買い_億",
+    "dividend": "配当支払額_億",
+}
+
+
+def closing_price(row, market):
+    splits = market.get("splits")
+    if splits is None or any(day >= row["start"] for day in splits):
+        return None, None
+    end = date.fromisoformat(row["end"])
+    for lag in range(8):
+        day = (end-timedelta(days=lag)).isoformat()
+        price = market["unadjusted"].get(day)
+        if price and isfinite(price) and price > 0:
+            return day, Decimal(str(price))
+    return None, None
+
+
+def display_values(row, market):
+    if not row["normal"]:
+        return {}
+    facts = {k: Decimal(f["value"]) for k, f in row["facts"].items() if k not in row["issues"]}
+    values = {}
+    for key, value in facts.items():
+        if key == "ordinary":
+            label = "税引前利益_億" if row["basis"] == "IFRS" else "経常利益_億"
+        elif key in LABELS:
+            label = LABELS[key]
+        else:
+            continue
+        if key in ("buy", "dividend"):
+            value = abs(value)
+        if label.endswith("_億"):
+            value /= 10**8
+        elif label.endswith("_pct"):
+            value *= 100
+        values[label] = value
+    if "assets" in facts and "equity" in facts:
+        values["負債_億"] = values["総資産_億"]-values["純資産_億"]
+    if "buy" in facts and "dividend" in facts:
+        total = values["自社株買い_億"]+values["配当支払額_億"]
+        values["総還元額_億"] = total
+        if total:
+            values["自社株買い比率_pct"] = 100*values["自社株買い_億"]/total
+
+    day, price = closing_price(row, market)
+    if price:
+        values["株価"] = price
+        for ratio, key in (("PER", "eps"), ("PBR", "bps")):
+            if facts.get(key, 0) > 0:
+                values[ratio] = price/facts[key]
+        if "dps" in facts:
+            values["配当利回り_pct"] = 100*facts["dps"]/price
+        if facts.get("shares", 0) > 0:
+            cap = price*facts["shares"]/10**8
+            values["時価総額_億"] = cap
+            for label, amount in (("自社株買い利回り_pct", "自社株買い_億"),
+                                  ("還元利回り_pct", "総還元額_億")):
+                if amount in values:
+                    values[label] = 100*values[amount]/cap
+    print("[年次算出]", row["end"], day, values)
+    return {k: int(v) if v == v.to_integral_value() else float(v) for k, v in values.items()}
+
+
+def display_json(rows, market):
+    series = {row["end"]: display_values(row, market) for row in reversed(rows[:10])}
+    return json.dumps(series, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
