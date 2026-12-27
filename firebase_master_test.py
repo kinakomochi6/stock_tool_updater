@@ -6807,6 +6807,10 @@ def _apply_delta_queue(args, searcher, target_codes, registry_db):
         queue, deferred = delta_plan.compute_delta_queue(
             target_codes, selections, registry_docs, versions, now, parts=parts
         )
+    if getattr(args, "save_plan", ""):
+        import nightly
+        nightly.save_plan(args.save_plan, args.plan_companies, searcher.edinet_code_map,
+                          searcher, selections, registry_docs, versions, queue, deferred)
     queued = [c for c in target_codes if c in queue]
     print(
         "[DELTA-QUEUE] "
@@ -7281,7 +7285,22 @@ def main():
         help="Directory of saved daily EDINET lists (YYYY-MM-DD.json) to select documents from instead of scanning EDINET",
     )
     parser.add_argument("--v5-shadow",action="store_true")
+    parser.add_argument("--save-plan")
+    parser.add_argument("--queue-file")
     args = parser.parse_args()
+    plan = None
+    if args.save_plan or args.queue_file:
+        import nightly
+        if (not args.index_snapshot or args.codes or args.test_set != "none"
+                or args.bs_only or args.financial_only or args.v5_shadow):
+            raise ValueError("nightly plans require an unfiltered snapshot")
+        if args.save_plan:
+            if args.queue_file or not args.incremental or not args.dry_run or args.total_shards != 1:
+                raise ValueError("planning must be a single read-only incremental run")
+        else:
+            if args.incremental or args.dry_run:
+                raise ValueError("queue workers consume an existing plan")
+            plan = nightly.load_plan(args.queue_file)
     if args.v5_shadow and not (args.dry_run and args.incremental and args.index_snapshot and
                                parse_codes_arg(args.codes) and not args.bs_only and not args.financial_only):
         raise ValueError("v5 requires selected dry snapshot")
@@ -7340,10 +7359,13 @@ def main():
                 f"{type(exc).__name__}: {exc}"
             )
 
-    companies_list = get_all_listed_codes()
-    
+    companies_list = ([plan["companies"][c] for c in plan["work"]]
+                      if plan else get_all_listed_codes())
+
     jpx_codes = {c["code"]: c for c in companies_list}
-    edinet_code_map = load_edinet_code_map()
+    edinet_code_map = plan["mapping"] if plan else load_edinet_code_map()
+    if args.save_plan and not edinet_code_map:
+        raise RuntimeError("EDINET code map unavailable")
 
     if requested_codes:
         companies_list = [
@@ -7390,7 +7412,9 @@ def main():
                 require_real_estate=not args.bs_only,
             )
     
-    if not requested_codes and not args.financial_only:
+    if plan and nightly.snapshot_id(searcher) != plan["snapshot"]:
+        raise RuntimeError("snapshot differs from plan")
+    if not plan and not requested_codes and not args.financial_only:
         # EDINETで見つかった全証券コードを抽出
         edinet_sec_codes = set()
         if not searcher.df_docs.empty:
@@ -7412,6 +7436,10 @@ def main():
     target_codes = [c["code"] for c in companies_list]
     info_dict = {c["code"]: c for c in companies_list}
     
+    if args.save_plan:
+        args.plan_companies = info_dict
+        target_codes = list(info_dict)
+
     # 分散処理のためのスライス計算
     target_codes = sorted(target_codes)  # 順序を固定するためソート
     total_len = len(target_codes)
@@ -7448,6 +7476,8 @@ def main():
         target_codes = _apply_delta_queue(
             args, searcher, target_codes, registry_db
         )
+        if args.save_plan:
+            return
         total_count = len(target_codes)
         print(f"\n差分モード: 処理対象は {total_count} 社です")
         if total_count == 0:
@@ -7884,6 +7914,9 @@ def main():
                 )
                 collection_ref.document(str(code)).set(combined_data, merge=True)
                 registry_write_done = True
+                if args.queue_file:
+                    with open(f"writes-{args.shard_index}.txt", "a") as log:
+                        print(code, file=log)
 
             _record_company_registry(
                 registry_db, registry_run_id, registry_epoch,

@@ -31,6 +31,11 @@ on:
     - cron: '17 15 * * *'
   workflow_dispatch:
     inputs:
+      update_mode:
+        description: 'Market update without codes (turn dry_run and bs_only off)'
+        type: choice
+        options: [incremental, full]
+        default: incremental
       v5_snapshot_run:
         description: 'V5 shadow only: successful scheduled run ID (explicit codes + dry run + notes)'
         type: string
@@ -122,8 +127,81 @@ on:
         default: false
 
 jobs:
+  route:
+    if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref_name == 'bs-repair') || (github.event_name == 'workflow_dispatch' && !inputs.full_financial_refresh && !inputs.codes && inputs.test_set == 'none')
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+    steps:
+      - id: route
+        env:
+          MODE: ${{ inputs.update_mode || 'incremental' }}
+          DISABLED: ${{ vars.DISABLE_INCREMENTAL }}
+          UNSAFE: ${{ inputs.dry_run || inputs.bs_only || inputs.financial_only || inputs.no_re_cache || inputs.v5_snapshot_run != '' || inputs.shadow_delta }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            MODE=repair
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$UNSAFE" == true ]]; then
+            echo "::error::For diagnostics select codes or a test set. Market updates require dry_run and bs_only off."
+            exit 1
+          elif [[ "$DISABLED" == true ]]; then
+            MODE=full
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+  index_once:
+    needs: route
+    if: needs.route.outputs.mode == 'incremental'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python nightly.py index
+        env:
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delta-days-scheduled
+          path: snapshot/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+  plan_once:
+    needs: index_once
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-days-scheduled
+          path: snapshot
+      - id: plan
+        run: python firebase_master_test.py --dry-run --incremental --index-snapshot snapshot --save-plan plan.json
+        env:
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-plan
+          path: plan.json
+          if-no-files-found: error
+          retention-days: 7
+
   scrape:
-    if: ${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref_name == 'bs-repair') }}
+    needs: [route, plan_once]
+    if: >-
+      ${{ !cancelled() && needs.route.result == 'success' &&
+      (needs.route.outputs.mode == 'full' || needs.route.outputs.mode == 'repair' ||
+      (needs.plan_once.result == 'success' && needs.plan_once.outputs.count > 0)) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -145,15 +223,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - uses: actions/download-artifact@v4
+        if: needs.route.outputs.mode == 'incremental'
+        with:
+          name: nightly-plan
+      - uses: actions/download-artifact@v4
+        if: needs.route.outputs.mode == 'incremental'
+        with:
+          name: delta-days-scheduled
+          path: snapshot
       - name: Run scraper shard
         env:
           EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
           ALLOW_FULL_FIRESTORE_WRITE: "1"
           PYTHONUNBUFFERED: "1"
-          DELTA_CAPTURE_DIR: ${{ matrix.shard == 0 && 'delta_capture' || '' }}
+          MODE: ${{ needs.route.outputs.mode }}
+          DELTA_CAPTURE_DIR: ${{ needs.route.outputs.mode != 'incremental' && matrix.shard == 0 && 'delta_capture' || '' }}
         run: |
-          if [ "${{ github.ref_name }}" = "bs-repair" ]; then
+          if [[ "$MODE" == incremental ]]; then
+            touch "writes-${{ matrix.shard }}.txt"
+            python firebase_master_test.py --total-shards 8 --shard-index ${{ matrix.shard }} --queue-file plan.json --index-snapshot snapshot
+          elif [[ "$MODE" == repair ]]; then
             set +e
             python firebase_master_test.py --total-shards 8 --shard-index ${{ matrix.shard }} --bs-only 2>&1 | tee repair.log
             status=${PIPESTATUS[0]}
@@ -168,7 +259,7 @@ jobs:
           fi
 
       - name: Upload scheduled delta days (shard 0)
-        if: ${{ always() && matrix.shard == 0 }}
+        if: ${{ always() && needs.route.outputs.mode != 'incremental' && matrix.shard == 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: delta-days-scheduled
@@ -176,14 +267,35 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  manual_guard:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.codes == '' && github.event.inputs.test_set == 'none' && github.event.inputs.full_financial_refresh != 'true' }}
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.route.outputs.mode == 'incremental'
+        with:
+          name: nightly-writes-${{ matrix.shard }}
+          path: writes-*.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  audit:
+    needs: [plan_once, scrape]
+    if: ${{ !cancelled() && needs.plan_once.result == 'success' && needs.plan_once.outputs.count > 0 }}
     runs-on: ubuntu-latest
     steps:
-      - name: Stop unsafe manual full update
-        run: |
-          echo "Manual full updates are disabled. Enter codes or choose a test_set."
-          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: nightly-plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-writes-*
+          path: writes
+          merge-multiple: true
+      - run: python nightly.py audit
+        env:
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
 
   diagnose:
     permissions:

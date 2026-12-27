@@ -1,0 +1,77 @@
+import datetime as dt
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import nightly
+
+
+def fake_day(day):
+    return {"metadata": {"parameter": {"date": day, "type": "2"}, "status": 200,
+                         "resultset": {"count": 0}}, "results": []}, ""
+
+
+def test_index_and_read_only_plan(tmp_path, monkeypatch):
+    import firebase_master_test as app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "run")
+    monkeypatch.delenv("WEEKLY_FULL", raising=False)
+    monkeypatch.setattr(nightly.time, "sleep", lambda _: None)
+    fetch = Mock(side_effect=fake_day)
+    nightly.index(fetch, dt.date(2026, 12, 27), tmp_path / "snapshot")
+    assert fetch.call_count == 366
+    assert fetch.call_args_list[0].args == ("2026-12-26",)
+    db = Mock()
+    db.collection.return_value.stream.return_value = [
+        SimpleNamespace(id="9999", to_dict=lambda: {})]
+    monkeypatch.setattr(app, "initialize_firebase", lambda: db)
+    monkeypatch.setattr(app, "EDINET_API_KEY", "offline")
+    monkeypatch.setattr(app, "get_all_listed_codes", lambda: [{"code": "1234"}])
+    monkeypatch.setattr(app, "load_edinet_code_map", lambda: {"1234": {"E"}})
+    monkeypatch.setattr(sys, "argv", ["app", "--dry-run", "--incremental",
+                                     "--index-snapshot", "snapshot", "--save-plan", "plan"])
+    app.main()
+    plan = nightly.load_plan("plan")
+    assert plan["work"] == ["1234"]
+    assert plan["mapping"] == {"1234": ["E"]}
+    db.batch.assert_not_called()
+    db.collection.return_value.document.assert_not_called()
+    monkeypatch.setenv("GITHUB_RUN_ID", "different")
+    with pytest.raises(ValueError):
+        nightly.load_plan("plan")
+
+
+def test_invalid_index_stops(tmp_path):
+    with pytest.raises(RuntimeError, match="timeout"):
+        nightly.index(lambda _: (None, "timeout"), dt.date.today(), tmp_path / "days")
+    with pytest.raises(ValueError, match="incomplete"):
+        nightly.snapshot_id(SimpleNamespace(v5_days={}))
+
+
+def test_reconciliation():
+    expected = dict(bs="b", note="n", revision=1)
+    plan = dict(run="run", work=["a"], queue=["a"], deferred={"s": {"note": {}}},
+                expected={"a": expected, "s": expected})
+    ledger = {"a": dict(revision=2, runId="run", bs=dict(attempted="b", applied="b"),
+                        note=dict(attempted="n", state="quarantined", attempts=1)),
+              "s": dict(revision=1, bs=dict(applied="b"))}
+    result = nightly.reconcile(plan, ledger, {"a"}, ["a"])
+    assert result["registry_matched"] == 2
+    assert result["processed"] == result["retry"] == result["quarantined"] == result["skipped"] == 1
+    ledger["a"]["bs"]["attempted"] = "wrong"
+    ledger["s"]["bs"].clear()
+    result = nightly.reconcile(plan, ledger, set(), ["a", "a"])
+    assert result["missed"] == ["a", "s"]
+    assert result["mismatch"] == result["duplicate"] == ["a"]
+
+
+def test_empty_plan_cannot_start_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "r")
+    path = tmp_path / "plan"
+    path.write_text(json.dumps(dict(run="r", work=[])))
+    with pytest.raises(ValueError):
+        nightly.load_plan(path)
