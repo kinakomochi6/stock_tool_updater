@@ -61,10 +61,12 @@ def save_plan(path, companies, mapping, searcher, selections, ledger, versions, 
             "note": registry.note_signature(code, selected["note"], versions["note"]),
             "revision": ledger.get(code, {}).get("revision", 0),
         }
-    work = sorted(selections if os.getenv("WEEKLY_FULL") == "true" else queue)
+    weekly_full = os.getenv("WEEKLY_FULL") == "true"
+    work = sorted(selections if weekly_full else queue)
     plan = dict(run=os.environ["GITHUB_RUN_ID"], snapshot=snapshot_id(searcher),
                 companies=companies, mapping={k: sorted(v) for k, v in mapping.items()},
-                expected=expected, queue=queue, deferred=deferred, work=work)
+                expected=expected, queue=queue, deferred=deferred, work=work,
+                weekly_full=weekly_full)
     Path(path).write_text(json.dumps(plan, ensure_ascii=False))
     output(count=len(work), queued=len(queue), skipped=len(expected)-len(work))
 
@@ -73,8 +75,10 @@ def load_plan(path):
     plan = json.loads(Path(path).read_text())
     work = plan["work"]
     if (plan["run"] != os.environ["GITHUB_RUN_ID"] or not work
-            or work != sorted(set(work)) or not set(plan["queue"]) <= set(work)
-            or not set(work) <= plan["companies"].keys()):
+            or work != sorted(plan["expected"] if plan["weekly_full"] else plan["queue"])
+            or plan["expected"].keys() != plan["companies"].keys()
+            or not set(plan["queue"]) <= plan["companies"].keys()
+            or any(plan["companies"][c]["code"] != c for c in work)):
         raise ValueError("invalid nightly work plan")
     return plan
 
@@ -108,15 +112,17 @@ def reconcile(plan, ledger, receipts, writes):
                 if data.get("attempts", 0):
                     continue
             elif part in plan["deferred"].get(code, {}):
+                if data.get("attempted") != expected[part] or not data.get("retry_at"):
+                    mismatch.add(code)
                 continue
             if data.get("applied") != expected[part]:
                 (mismatch if active else missed).add(code)
+    failed = (missed | mismatch | duplicate) & plan["expected"].keys()
     return dict(queued=len(plan["queue"]), planned=len(work),
                 processed=len(work & receipts & set(counts)),
                 skipped=len(plan["expected"])-len(work),
                 quarantined=len(quarantined), retry=len(retries),
-                registry_matched=len(plan["expected"])-(len((missed | mismatch | duplicate)
-                                                          & plan["expected"].keys())),
+                registry_matched=len(plan["expected"]) - len(failed),
                 missed=sorted(missed), mismatch=sorted(mismatch), duplicate=sorted(duplicate))
 
 
