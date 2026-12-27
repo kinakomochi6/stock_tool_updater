@@ -75,3 +75,19 @@ class Weekly(unittest.TestCase):
         queued = ns['_apply_delta_queue'](args, searcher, args.codes.split(','), None)
         db.collection.return_value.stream.assert_called_once_with()
         self.assertEqual(queued, ['1234', '5678'])
+
+    def test_partial_registry_stream_stops_before_writes(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+
+        def stream():
+            yield NS(id="1234", to_dict=lambda: {})
+            raise TimeoutError("interrupted")
+
+        db = Mock()
+        db.collection.return_value.stream.return_value = stream()
+        run = self._delta_queue_namespace()['_apply_delta_queue']
+        with self.assertRaisesRegex(RuntimeError, "registry read failed; incremental stopped"):
+            run(NS(bs_only=True, dry_run=False, codes=""),
+                NS(find_best_bs_doc=lambda _: (None, '', '')), ['1234', '5678'], db)
+        db.batch.assert_not_called()
