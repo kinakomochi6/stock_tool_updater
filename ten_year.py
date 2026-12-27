@@ -1,0 +1,105 @@
+"""Private annual observations. All dates are ISO dates, newest period first."""
+from datetime import date, timedelta
+from decimal import Decimal
+from hashlib import sha256
+from io import BytesIO
+import json
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+
+def digest(data):
+    return sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def periods(reports):
+    by_end = {}
+    if len({r["edinetCode"] for r in reports}) != 1:
+        raise ValueError("ambiguous issuer")
+    for r in reports:
+        end = date.fromisoformat(r["periodEnd"])
+        if end in by_end and by_end[end] != r:
+            raise ValueError("ambiguous period or correction")
+        by_end[end] = r
+    end = max(by_end)
+    rows = []
+    while end in by_end and len(rows) < 10:
+        report = by_end[end]
+        start = date.fromisoformat(report["periodStart"])
+        if start >= end:
+            raise ValueError("invalid period")
+        rows.append(dict(start=start.isoformat(), end=end.isoformat(),
+                         normal=(end-start).days in (364, 365), facts={}, issues={}))
+        end = start - timedelta(days=1)
+    return rows, [by_end[date.fromisoformat(row["end"])] for row in rows]
+
+
+def read_report(payload):
+    with ZipFile(BytesIO(payload)) as archive:
+        name, = [n for n in archive.namelist() if "PublicDoc/" in n and n.endswith(".xbrl")]
+        root = ET.fromstring(archive.read(name))
+    dei = {f.tag.split("}")[-1]: (f.text or "").strip() for f in root if "/jpdei/" in f.tag}
+    basis = dei["AccountingStandardsDEI"]
+    scope = {"true": "group", "1": "group", "false": "solo", "0": "solo"}[
+        dei["WhetherConsolidatedFinancialStatementsArePreparedDEI"]]
+    contexts = {c.attrib["id"]: (c.findtext(".//{*}startDate"), c.findtext(".//{*}endDate"))
+                for c in root.findall("{*}context")}
+    return basis, scope, contexts, root
+
+
+def collect(reports, download, selectors, offsets=(0, 5)):
+    rows, chain = periods(reports)
+    for offset in offsets:
+        if offset >= len(rows):
+            continue
+        doc = chain[offset]["docID"]
+        payload = download(doc)
+        basis, scope, contexts, root = read_report(payload)
+        if offset == 0:
+            for row in rows:
+                row.update(basis=basis, scope=scope)
+        if (basis, scope) != (rows[0]["basis"], rows[0]["scope"]):
+            rows[offset]["issues"][doc] = "basis/scope change"
+            continue
+        for i, row in enumerate(rows[offset:offset+5]):
+            ctx = f"Prior{i}YearDuration" if i else "CurrentYearDuration"
+            if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
+                ctx += "_NonConsolidatedMember"
+            if contexts.get(ctx) != (row["start"], row["end"]):
+                row["issues"][doc] = "missing or mismatched period"
+                continue
+            for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
+                if i >= depth:
+                    continue
+                values = {Decimal(f.text.strip()) for f in root
+                          if f.get("contextRef") == ctx and f.get("unitRef") == unit
+                          and f.tag.endswith("}"+tag) and "/"+taxonomy+"/" in f.tag
+                          and f.text and f.get("{http://www.w3.org/2001/XMLSchema-instance}nil")
+                          not in ("true", "1")}
+                if not values:
+                    continue
+                value = next(iter(values))
+                if (len(values) != 1 or not value.is_finite() or
+                        (unit == "JPY" and value != value.to_integral_value())):
+                    row["issues"][key] = "invalid or conflicting facts"
+                    continue
+                amount = int(value) if unit == "JPY" else str(value)
+                fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=unit,
+                            sha256=sha256(payload).hexdigest())
+                previous = row["facts"].get(key)
+                if previous and Decimal(previous["value"]) != value:
+                    row["issues"][key] = "conflicting reports"
+                else:
+                    row["facts"][key] = fact
+            print("[十年系列]", doc, basis, scope, row["end"], row["facts"], row["issues"])
+    return rows
+
+
+def stage_periods(batch, issuer_ref, rows):
+    for row in rows:
+        key = "_".join(row[k] for k in ("start", "end", "scope", "basis"))
+        period = issuer_ref.collection("periods").document(key)
+        version = dict(row, extractor=1)
+        vid = digest(version)
+        batch.set(period.collection("versions").document(vid), version)
+        batch.set(period, {"selected": vid})
