@@ -57,3 +57,13 @@ def test_extension_conflicts_and_priority():
     assert rows[1]["issues"]["operating"] == "invalid or conflicting facts"
     assert rows[3]["issues"]["operating"] == "conflicting reports"
     assert t.operations(rows)["10年最低営業利益_億_年数"] == 2
+
+
+@pytest.mark.parametrize("dps,expected", [(0, 0), (10, 10), ("10.01", None), (-1, None)])
+def test_dividend_yield_guard_preserves_filing(dps, expected):
+    row = t.periods(reports(1))[0][0]
+    row["facts"] = {"dps": {"value": dps}, "payout": {"value": "2.1"}}
+    values = t.display_values(row, {"splits": [], "unadjusted": {row["end"]: 100}})
+    assert values.get("配当利回り_pct") == expected
+    assert values["配当性向_pct"] == 210
+    assert values["DPS"] == float(dps)

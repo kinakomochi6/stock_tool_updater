@@ -457,7 +457,11 @@ def display_values(row, market):
             if facts.get(key, 0) > 0:
                 values[ratio] = price/facts[key]
         if "dps" in facts:
-            values["配当利回り_pct"] = 100*facts["dps"]/price
+            dividend_yield = 100*facts["dps"]/price
+            if 0 <= dividend_yield <= 10:
+                values["配当利回り_pct"] = dividend_yield
+            else:
+                print("[年次欠測]", row["end"], "配当利回り_pct", dividend_yield)
         if facts.get("shares", 0) > 0:
             cap = price*facts["shares"]/10**8
             values["時価総額_億"] = cap
