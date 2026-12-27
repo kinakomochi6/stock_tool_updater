@@ -97,6 +97,13 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                            if "/"+taxonomy+"/" in f.tag and
                            (f.get("unitRef") == unit or
                             (key == "employees" and f.get("unitRef") == "pure"))]
+                if key == "buy" and not matches:
+                    # A nil, empty or wrong-unit purchase is not an absent line.
+                    if any(f.get("contextRef") == ctx and f.tag.endswith("}"+tag)
+                           and "/"+taxonomy+"/" in f.tag for f in root):
+                        row["issues"][key] = "unusable purchase fact"
+                    else:
+                        row["buy_absent_in"] = doc
                 try:
                     values = {Decimal(f.text.strip()) for f in matches}
                 except ArithmeticError:
@@ -125,7 +132,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 4
+EXTRACTOR = 5
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -179,10 +186,21 @@ UNITS = {**dict.fromkeys(("eps", "bps", "diluted", "dps", "interim"), "JPYPerSha
          "shares": "shares", "employees": "employees"}
 
 
+def effective_values(row):
+    facts = {k: Decimal(f["value"]) for k, f in row["facts"].items() if k not in row["issues"]}
+    # Keep inferred amounts out of the source facts and their audit trail.
+    if ("buy_absent_in" in row and "financing_cf" in facts and "buy" not in row["facts"]
+            and row["issues"].get("buy") in (None, "missing")):
+        facts["buy"] = Decimal(0)
+    return facts
+
+
 def observed(rows, *keys):
     for row in rows:
-        if row["normal"] and all(k in row["facts"] and k not in row["issues"] for k in keys):
-            yield (row["end"], *(Decimal(row["facts"][k]["value"]) for k in keys))
+        if row["normal"]:
+            facts = effective_values(row)
+            if all(k in facts for k in keys):
+                yield (row["end"], *(facts[k] for k in keys))
 
 
 def record(out, name, values, compute):
@@ -357,7 +375,7 @@ def closing_price(row, market):
 def display_values(row, market):
     if not row["normal"]:
         return {}
-    facts = {k: Decimal(f["value"]) for k, f in row["facts"].items() if k not in row["issues"]}
+    facts = effective_values(row)
     values = {}
     for key, value in facts.items():
         if key == "ordinary":
