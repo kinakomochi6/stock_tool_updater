@@ -8,7 +8,7 @@ import ten_year as t
 from test_ten_year import package, reports
 
 
-def filing(doc, basis="Japan GAAP", solo=False):
+def filing(doc, basis="Japan GAAP", solo=False, payout=None):
     with ZipFile(BytesIO(package(doc, basis=basis))) as z:
         xml = z.read(z.namelist()[0]).decode().removesuffix("</xbrl>")
     if solo:
@@ -23,6 +23,7 @@ def filing(doc, basis="Japan GAAP", solo=False):
         if member:
             xml += f'<context id="{duration+member}"><period><startDate>{year}-01-01</startDate><endDate>{year}-12-31</endDate></period></context>'
             xml += f'<context id="{inst+member}"><period><instant>{year}-12-31</instant></period></context>'
+        reference = [(duration+member, "PayoutRatio", "pure", payout)] if payout is not None else []
         for ctx, tag, unit, val in [
             (duration, "DividendPaidPerShare", "JPYPerShares", 99 if member else 2),
             (inst+member, "TotalNumberOfIssuedShares", "shares", 1000000),
@@ -36,7 +37,7 @@ def filing(doc, basis="Japan GAAP", solo=False):
             (inst, "RatioOfOwnersEquityToGrossAssetsIFRS", "pure", "0.4"),
             (inst, "EquityToAssetRatioIFRS", "JPYPerShares", 20),
             (duration, "TotalAssets", "JPY", 1),
-        ] + ([(duration+member, "DividendPaidPerShare", "JPYPerShares", 2)] if member else []):
+        ] + reference + ([(duration+member, "DividendPaidPerShare", "JPYPerShares", 2)] if member else []):
             name = tag+"SummaryOfBusinessResults"
             xml += f'<p:{name} xmlns:p="x/jpcrp/x" contextRef="{ctx}" unitRef="{unit}">{val}</p:{name}>'
     data = BytesIO()
@@ -69,7 +70,7 @@ def test_graph():
     assert "株価" not in series["2024-12-31"]
     assert series["2025-12-31"] == {
         "株価": 100, "PER": 10, "PBR": 2, "配当利回り_pct": 2, "EPS": 10, "BPS": 50,
-        "DPS": 2, "ROE_pct": 12.5, "発行済株式数": 1000000, "時価総額_億": 1,
+        "DPS": 2, "配当性向_pct": 20, "ROE_pct": 12.5, "発行済株式数": 1000000, "時価総額_億": 1,
         "総資産_億": 5, "負債_億": 2, "純資産_億": 3, "自社株買い_億": .01,
         "配当支払額_億": .03, "総還元額_億": .04, "自社株買い比率_pct": 25,
         "自社株買い利回り_pct": 1, "還元利回り_pct": 4}
@@ -139,3 +140,37 @@ def test_aggregate_inputs_still_check_overlapping_filings():
     assert rows[2]["issues"]["eps"] == "conflicting reports"
     assert rows[2]["facts"]["sales"]["docID"] == "2025"
     assert "EPS" not in t.display_values(rows[2], {})
+
+
+def test_current_payout_rechecks_splits_and_report(monkeypatch):
+    import firebase_master_test as app
+
+    report, = reports(1)
+    payload = filing(report["docID"], payout="2.1")
+    download = MagicMock(return_value=payload)
+    monkeypatch.setattr(app, "download_edinet_zip", download)
+    current = {}
+    app.apply_current_payout(current, {"splits": []}, report, None, payload)
+    assert current["配当性向_pct"] == 20
+    assert current["配当性向_開示値_pct"] == 210
+    for splits, expected in [([], 20), (None, None), (["2025-04-01"], None)]:
+        result = {}
+        app.apply_current_payout(result, {"splits": splits}, report, current, None)
+        assert result["配当性向_pct"] == expected
+        assert result["配当性向_開示値_pct"] == 210
+    download.assert_not_called()
+    changed = dict(report, docID="correction")
+    app.apply_current_payout(result, {"splits": []}, changed, current, None)
+    download.assert_called_once_with("correction")
+    assert result["配当性向_pct"] == 20
+
+
+def test_current_payout_no_solo_fallback():
+    import firebase_master_test as app
+
+    report, = reports(1)
+    data = {"配当性向_pct": 50}
+    app.apply_current_payout(data, {"splits": []}, report, None,
+                             filing(report["docID"], solo=True, payout="0.3"))
+    assert data["配当性向_pct"] is None
+    assert data["配当性向_開示値_pct"] == 30

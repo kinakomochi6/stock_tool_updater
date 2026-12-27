@@ -1645,6 +1645,7 @@ class EdinetSearcher:
                     'docDescription': item.get('docDescription', ''),
                     'docTypeCode': doc_type,
                     'xbrlFlag': xbrl_flag,
+                    'periodStart': item.get('periodStart'),
                     'periodEnd': self._period_end_for_document(item),
                     'submitDateTime': str(item.get('submitDateTime', '') or ''),
                     'withdrawalStatus': str(item.get('withdrawalStatus', '') or ''),
@@ -6121,13 +6122,13 @@ def empty_financial_data(price=0, market_cap_oku=0):
         "4年自社株買い利回り_pct": 0, "4年平均自社株買い_億": 0, "4年平均総還元額_億": 0,
         "10年平均時価総額_億": 0, "4年平均還元利回り_pct": 0, "4年自社株買い比率_pct": 0,
         "4年最低営業利益_億": 0, "4年最低経常利益_億": 0, "4年最低経常利益_基準": "欠測", "純資産_億": 0,
-        "10年増配率_pct": 0, "10年減配率_pct": 0, "配当性向_pct": 0,
+        "10年増配率_pct": 0, "10年減配率_pct": 0, "配当性向_pct": None, "配当性向_開示値_pct": None,
     }
 
 
 CURRENT_FINANCIAL_DATA_FIELDS = {
     "株価", "配当利回り_pct", "EPS", "PBR", "PER", "ROE_pct",
-    "時価総額_億", "純資産_億", "配当性向_pct",
+    "時価総額_億", "純資産_億", "配当性向_pct", "配当性向_開示値_pct",
     "配当利回り_取得元", "配当利回り_検証状態",
     "EPS_取得元", "EPS_検証状態",
 }
@@ -6146,6 +6147,7 @@ def as_finite_number(value):
 
 
 ORDINARY_CACHE_FIELD = "経常利益_有報系列_v1"
+PAYOUT_CACHE_FIELD = "配当性向_有報_v1"
 ORDINARY_CONTEXTS = ("CurrentYearDuration", "Prior1YearDuration",
                      "Prior2YearDuration", "Prior3YearDuration")
 
@@ -6197,6 +6199,38 @@ def annual_ordinary_incomes(payload):
     series = [next(iter(values)) for c in ORDINARY_CONTEXTS
               if len(values := amounts.get(c + suffix, ())) == 1]
     return (basis if series else "欠測"), series
+
+
+def apply_current_payout(data, market, report, existing, payload):
+    """Cache filing inputs only. Recheck splits each run and share the ZIP with income."""
+    from ten_year import collect, consolidated_payout, effective_values, summary
+
+    def selectors(basis, scope):
+        fields = summary(basis, scope)
+        return {key: fields[key] for key in ("eps", "dps", "payout")}
+
+    doc = report["docID"]
+    data["配当性向_pct"] = data["配当性向_開示値_pct"] = None
+    cached = (existing or {}).get(PAYOUT_CACHE_FIELD)
+    try:
+        if isinstance(cached, dict) and cached.get("doc_id") == doc and payload is None:
+            row = json.loads(cached["row"])
+        else:
+            if payload is None:
+                payload = download_edinet_zip(doc)
+            row, = collect([report], lambda _: payload, selectors)
+            data[PAYOUT_CACHE_FIELD] = {"doc_id": doc, "row": json.dumps(row, ensure_ascii=False)}
+        disclosed = effective_values(row).get("payout")
+        if disclosed is not None:
+            data["配当性向_開示値_pct"] = float(disclosed * 100)
+        payout = consolidated_payout(row, market)
+        if payout is not None:
+            data["配当性向_pct"] = float(payout)
+        print(f" -> [配当性向] {doc} 連結={data['配当性向_pct']} 開示={data['配当性向_開示値_pct']}")
+    except (ValueError, KeyError, TypeError, ArithmeticError, ET.ParseError,
+            zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        print(f" -> [配当性向] {doc} 取得・解析失敗: {exc}")
+    return payload
 
 
 def apply_ordinary_income(data, meta, doc_id, existing, payload):
@@ -6407,11 +6441,6 @@ def get_financial_data(code, include_history=True, *, evidence=None):
             shares = (data["時価総額_億"] * 100000000) / fb.get("price")
             data["純資産_億"] = round((fb.get("bps") * shares) / 100000000, 1)
 
-        # 配当性向の計算: 1株配当 / EPS
-        if data["EPS"] > 0 and data["配当利回り_pct"] > 0 and fb.get("price", 0) > 0:
-            div_per_share = fb.get("price") * (data["配当利回り_pct"] / 100)
-            data["配当性向_pct"] = round((div_per_share / data["EPS"]) * 100, 1)
-
         return data if include_history else retain_current_financial_fields(data)
     info = {}
     symbol = getattr(ticker, "ticker", f"{code}.T")
@@ -6455,12 +6484,6 @@ def get_financial_data(code, include_history=True, *, evidence=None):
         data["PBR"] = round(price_to_book, 2)
     if eps > 0 and data["株価"] > 0:
         data["PER"] = round(data["株価"] / eps, 2)
-    payout = as_finite_number(info.get('payoutRatio')) or 0
-    trailing_dividend = as_finite_number(info.get('trailingAnnualDividendRate')) or 0
-    if eps > 0 and trailing_dividend > 0:
-        data["配当性向_pct"] = round(trailing_dividend / eps * 100, 1)
-    elif payout:
-        data["配当性向_pct"] = round(payout * 100, 1)
     roe = info.get('returnOnEquity', 0)
     if roe: data["ROE_pct"] = round(roe * 100, 2)
     if data["PBR"] > 0: data["純資産_億"] = round(data["時価総額_億"] / data["PBR"], 1)
@@ -6470,6 +6493,9 @@ def get_financial_data(code, include_history=True, *, evidence=None):
 
     try:
         hist_10y = ticker.history(period="10y")
+        if evidence is not None and not hist_10y.empty:
+            from ten_year import split_history
+            evidence["market"] = split_history(hist_10y)
         if not hist_10y.empty and shares > 0:
             data["10年平均時価総額_億"] = round((hist_10y['Close'].mean() * shares) / 100000000, 1)
         divs = ticker.dividends
@@ -7591,6 +7617,9 @@ def main():
         if args.financial_only:
             try:
                 financial_data = get_financial_data(code, include_history=False)
+                # 有報を取得しない株価専用更新では直近の有報由来の値を維持する。
+                financial_data.pop("配当性向_pct", None)
+                financial_data.pop("配当性向_開示値_pct", None)
                 financial_data.update({
                     "★企業名": company_name,
                     "★市場区分": market,
@@ -7671,12 +7700,14 @@ def main():
                 "B/S_取得書類": "なし", "不動産_取得書類": "なし"
             })
             
+            report = None if args.bs_only else searcher.find_best_re_row(code)
+            re_doc_id = report["docID"] if report else None
             if args.bs_only:
                 fin_data = empty_financial_data()
             else:
                 try:
                     fin_data = (get_financial_data(code, evidence=meta)
-                                if probe is not None else get_financial_data(code))
+                                if probe is not None or report else get_financial_data(code))
                 except Exception as e:
                     print(f" -> [警告] 株価・還元データの取得に失敗しました。B/S処理は続行します: {e}")
                     fin_data = empty_financial_data()
@@ -7793,7 +7824,6 @@ def main():
                 time.sleep(2)  # API制限対策・待機
             
             # 不動産と有価証券データの取得
-            re_doc_id = searcher.find_best_re_doc(code) if not args.bs_only else None
             existing_doc = zip_bytes = None
             if re_doc_id:
                 re_sec_data = None
@@ -7925,6 +7955,9 @@ def main():
 
             # 有価証券含み益のB/S照合ゲート（不動産には適用しない）
             if not args.bs_only:
+                if report:
+                    zip_bytes = apply_current_payout(combined_data, meta.get("market", {}),
+                                                     report, existing_doc, zip_bytes)
                 apply_ordinary_income(combined_data, meta, re_doc_id, existing_doc, zip_bytes)
                 sec_gate = gate_securities_gain(
                     combined_data.get("有価証券_含み益_億", 0),
