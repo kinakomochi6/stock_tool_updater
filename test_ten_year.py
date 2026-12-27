@@ -185,3 +185,18 @@ def test_ifrs_financing_cash_flows():
     assert t.operations(rows)["10年平均総還元額_億"] == 4
     assert rows[1]["facts"]["dividend"]["value"] == -1
     assert "buy" not in rows[1]["facts"]
+
+
+def test_per_normalizes_split_across_filing_vintages():
+    docs = [dict(r, submitDateTime=r["periodEnd"][:4]+"-12-31 15:00") for r in reports()]
+    def download(doc):
+        return package(doc, [("jpcrp", "BasicEarningsLossPerShareIFRSSummaryOfBusinessResults",
+                              "JPYPerShares", [10 if int(doc) >= 2022 else 30]*5)], "IFRS")
+    rows = t.annual_series(docs, download)
+    market = dict(close={r["end"]: 100 for r in rows}, shares=1,
+                  splits=["2022-03-01"], split_ratios={"2022-03-01": 3})
+    out = t.market_metrics(rows, market)
+    assert out["10年平均PER_赤字除_年数"] == 10
+    assert out["10年平均PER_赤字除"] == 10
+    assert t.comparable_eps(rows[-1], dict(market, split_ratios={})) is None
+    assert t.comparable_eps(rows[4], dict(market, split_ratios={"2022-03-01": 2})) is None

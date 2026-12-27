@@ -112,16 +112,20 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                 amount = int(value) if unit in ("JPY", "shares", "employees") else str(value)
                 fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=matches[0].get("unitRef"),
                             sha256=checksum)
+                if key == "eps":
+                    row.setdefault("eps_sources", []).append(dict(
+                        value=amount, end=chain[offset]["periodEnd"], docID=doc,
+                        filed=(chain[offset].get("submitDateTime") or "")[:10]))
                 previous = row["facts"].get(key)
                 if previous and Decimal(previous["value"]) != value:
-                    row["issues"][key] = "conflicting reports"
+                    row["issues"].setdefault(key, "conflicting reports")
                 else:
                     row["facts"][key] = fact
             print("[十年系列]", doc, basis, scope, row["end"], row["facts"], row["issues"])
     return rows
 
 
-EXTRACTOR = 3
+EXTRACTOR = 4
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -257,11 +261,48 @@ def market_snapshot(ticker, as_of):
         return {d.date().isoformat(): float(x) for d, x in history[column].dropna().items()
                 if isfinite(x) and x > 0}
 
+    ratios = None
+    if "Stock Splits" in history and not history["Stock Splits"].isna().any():
+        ratios = {d.date().isoformat(): float(x) for d, x in history["Stock Splits"].items() if x}
     return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
                 close=prices("Adj Close"), unadjusted=prices("Close"),
-                splits=([d.date().isoformat() for d, x in history["Stock Splits"].items() if x]
-                        if "Stock Splits" in history else None),
+                splits=list(ratios) if ratios is not None else None, split_ratios=ratios,
                 source="yfinance history(10y) Adj Close and Close")
+
+
+def comparable_eps(row, market):
+    """Match filing EPS to split-adjusted prices without changing displayed facts."""
+    splits = market["splits"]
+    issue = row["issues"].get("eps")
+    if (not row["normal"] or "eps" not in row["facts"] or splits is None
+            or issue not in (None, "conflicting reports")):
+        return None
+    if not any(day >= row["end"][:4]+"-01-01" for day in splits):
+        return None if issue else Decimal(row["facts"]["eps"]["value"])
+    # Comparatives already reflect splits through the source filing's fiscal end.
+    # A split between that end and submission may also be reflected.
+    by_factor = {}
+    for source in row.get("eps_sources", []):
+        factor = Decimal(1)
+        for day in splits:
+            if day <= source["end"]:
+                continue
+            ratio = market.get("split_ratios", {}).get(day)
+            if (not ratio or not isfinite(ratio) or ratio <= 0
+                    or not source["filed"] or day <= source["filed"]):
+                return None
+            factor *= Decimal(str(ratio))
+        value = Decimal(source["value"]) / factor
+        if by_factor.setdefault(factor, value) != value:
+            return None
+    # Allow rounding to sen only across different split bases.
+    values = by_factor.values()
+    if not values or max(values)-min(values) >= Decimal("0.01"):
+        return None
+    if issue and len(by_factor) < 2:
+        return None
+    return next(iter(values))
+
 
 
 def market_metrics(rows, market):
@@ -270,11 +311,11 @@ def market_metrics(rows, market):
         prices.setdefault(day[:4], []).append(Decimal(str(price)))
     out = {}
     per = []
-    for end, eps in observed(rows, "eps"):
+    for row in rows:
+        end = row["end"]
         year = end[:4]
-        # A later split may have been reflected retrospectively in the filing.
-        if (eps > 0 and year in prices and market["splits"] is not None
-                and not any(day >= year+"-01-01" for day in market["splits"])):
+        eps = comparable_eps(row, market)
+        if eps is not None and eps > 0 and year in prices:
             per.append((end, sum(prices[year])/len(prices[year])/eps))
     record(out, "10年平均PER_赤字除", per, lambda v: sum(x for _, x in v)/len(v))
     cap = (sum(map(sum, prices.values()))*market["shares"]/len(market["close"])
