@@ -6474,13 +6474,11 @@ def get_financial_data(code, include_history=True, *, evidence=None):
             
             observations = []
             for date in cols:
-                op = np.nan
-                for key in ['Operating Income', 'Operating Revenue']:
-                    if key in financials.index and pd.notna(financials.loc[key, date]):
-                        op = financials.loc[key, date]
-                        break
-                if pd.notna(op): op_incomes.append(op)
-                
+                if 'Operating Income' in financials.index:
+                    op = financials.loc['Operating Income', date]
+                    if pd.notna(op):
+                        op_incomes.append(op)
+
                 net = np.nan
                 if 'Net Income' in financials.index and pd.notna(financials.loc['Net Income', date]):
                     net = financials.loc['Net Income', date]

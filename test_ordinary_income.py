@@ -79,3 +79,10 @@ def test_pretax_is_never_ordinary_income(ticker_data):
                         "Operating Income": [5e8, 6e8]})
     assert data["4年最低営業利益_億"] == 5
     assert data["4年最低経常利益_億"] == 0
+
+
+def test_operating_revenue_never_fills_missing_profit(ticker_data):
+    rows = {"Operating Revenue": [1e8, 2e8]}
+    assert ticker_data(rows)["4年最低営業利益_億"] == 0
+    rows["Operating Income"] = [None, 5e8]
+    assert ticker_data(rows)["4年最低営業利益_億"] == 5
