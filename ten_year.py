@@ -48,6 +48,27 @@ def read_report(payload):
     return basis, scope, contexts, root
 
 
+def annual_candidates(basis, key, taxonomy, tag, age):
+    # Only the current and comparative periods have PL facts.
+    if key == "sales":
+        yield "summary", taxonomy, tag
+        if basis == "Japan GAAP":
+            for name in ("OperatingRevenue1", "OperatingRevenue2", "GrossOperatingRevenue"):
+                yield "summary", "jpcrp", name+"SummaryOfBusinessResults"
+            yield "kfd", "jpcrp", "RevenueKeyFinancialData"
+        if age < 2:
+            yield ("pl", "jpigp", "RevenueIFRS") if basis == "IFRS" else ("pl", "jppfs", "NetSales")
+    elif age < 2:
+        yield "pl", taxonomy, tag
+
+
+def annual_matches(index, ctx, candidates):
+    for source, taxonomy, name in candidates:
+        for f in index.get((ctx, name), ()):
+            if f.get("unitRef") == "JPY" and "/"+taxonomy+"/" in f.tag and "/030000/asr/" not in f.tag:
+                yield source, f
+
+
 def collect(reports, download, selectors, offsets=(0, 5)):
     rows, chain = periods(reports)
     for offset in offsets:
@@ -73,7 +94,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
             for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
                 # Preserve the original cross-report checks for the three aggregate inputs.
                 extra_summary = depth == 5 and key not in ("income", "ordinary", "eps")
-                if i >= depth or (extra_summary and offset not in (0, 5)):
+                if i >= depth or (extra_summary and key != "sales" and offset not in (0, 5)):
                     continue
                 instant = key in INSTANT
                 ctx = prefix + ("Instant" if instant else "Duration")
@@ -97,6 +118,14 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                            if "/"+taxonomy+"/" in f.tag and
                            (f.get("unitRef") == unit or
                             (key == "employees" and f.get("unitRef") == "pure"))]
+                source = None
+                if key in ("sales", "operating"):
+                    candidates = annual_candidates(basis, key, taxonomy, tag, i)
+                    selected = list(annual_matches(index, ctx, candidates))
+                    matches = [f for _, f in selected]
+                    if selected:
+                        source = selected[0][0]
+                        tag = matches[0].tag.split("}")[-1]
                 if key == "buy" and not matches:
                     # A nil, empty or wrong-unit purchase is not an absent line.
                     if any(f.get("contextRef") == ctx and f.tag.endswith("}"+tag)
@@ -119,6 +148,8 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                 amount = int(value) if unit in ("JPY", "shares", "employees") else str(value)
                 fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=matches[0].get("unitRef"),
                             sha256=checksum)
+                if source:
+                    fact.update(source=source, namespace=matches[0].tag[1:].split("}")[0])
                 if key == "eps":
                     row.setdefault("eps_sources", []).append(dict(
                         value=amount, end=chain[offset]["periodEnd"], docID=doc,
@@ -132,7 +163,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 5
+EXTRACTOR = 6
 
 
 def stage_periods(batch, issuer_ref, rows):
