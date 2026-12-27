@@ -7286,6 +7286,8 @@ def main():
                                parse_codes_arg(args.codes) and not args.bs_only and not args.financial_only):
         raise ValueError("v5 requires selected dry snapshot")
 
+    if args.incremental and args.financial_only:
+        raise ValueError("--incremental requires EDINET selection, incompatible with --financial-only")
     if args.bs_only and args.financial_only:
         raise ValueError("--bs-only と --financial-only は同時に指定できません。")
     if not args.financial_only and not EDINET_API_KEY:
