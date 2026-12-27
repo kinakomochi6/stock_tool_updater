@@ -200,3 +200,43 @@ def test_per_normalizes_split_across_filing_vintages():
     assert out["10年平均PER_赤字除"] == 10
     assert t.comparable_eps(rows[-1], dict(market, split_ratios={})) is None
     assert t.comparable_eps(rows[4], dict(market, split_ratios={"2022-03-01": 2})) is None
+
+
+def test_dividend_only_year_requires_financing_cf_for_zero_purchase():
+    tags = [
+        ("jpcrp", "CashFlowsFromUsedInFinancingActivitiesIFRSSummaryOfBusinessResults",
+         "JPY", [-500000000, 0]),
+        ("jpigp", "PaymentsForPurchaseOfTreasurySharesFinCFIFRS", "JPY", [-200000000]),
+        ("jpigp", "DividendsPaidFinCFIFRS", "JPY", [-300000000, -300000000])]
+    rows = t.annual_series(reports(3), lambda d: package(d, tags if d == "2025" else tags[-1:], "IFRS"))
+    out = t.operations(rows)
+    assert out["10年平均自社株買い_億"] == 1
+    assert out["10年平均総還元額_億"] == 4
+    assert out["10年平均総還元額_億_年数"] == 2
+    assert out["10年自社株買い比率_pct"] == 25
+    assert t.display_values(rows[1], {})["総還元額_億"] == 3
+    assert t.display_values(rows[1], {})["自社株買い比率_pct"] == 0
+    assert "buy" not in rows[1]["facts"]
+    assert "総還元額_億" not in t.display_values(rows[2], {})
+    rows[1]["issues"]["financing_cf"] = "conflicting reports"
+    assert not t.payouts(rows[1:])
+
+
+@pytest.mark.parametrize("unit,value", [("JPY", ""), ("USD", 1), ("JPY", "bad")])
+def test_invalid_purchase_is_not_zero(unit, value):
+    tags = [
+        ("jpcrp", "NetCashProvidedByUsedInFinancingActivitiesSummaryOfBusinessResults", "JPY", [1]),
+        ("jppfs", "PurchaseOfTreasuryStockFinCF", unit, [value]),
+        ("jppfs", "CashDividendsPaidFinCF", "JPY", [-1])]
+    rows = t.annual_series(reports(1), lambda d: package(d, tags))
+    assert not t.payouts(rows)
+    assert t.operations(rows)["10年平均自社株買い_億"] is None
+
+
+def test_summary_without_compatible_statement_does_not_imply_zero():
+    tags = [("jpcrp", "NetCashProvidedByUsedInFinancingActivitiesSummaryOfBusinessResults",
+             "JPY", [1, 2, 3])]
+    rows = t.annual_series(reports(3), lambda d: package(d, tags) if d == "2025"
+                           else package(d, basis="IFRS"))
+    assert t.operations(rows)["10年平均自社株買い_億_年数"] == 2
+    assert "自社株買い_億" not in t.display_values(rows[2], {})
