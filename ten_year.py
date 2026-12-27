@@ -187,3 +187,39 @@ def operations(rows):
     record(out, "10年自社株買い比率_pct", paired,
            lambda v: 100*sum(q for _, q, _ in v)/total if (total := sum(x for _, _, x in v)) else None)
     return out
+
+
+def market_snapshot(ticker, as_of):
+    history = ticker.history(period="10y")
+    if history.empty:
+        raise ValueError("empty market history")
+    return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
+                close={d.date().isoformat(): float(x) for d, x in history["Close"].dropna().items()
+                       if x > 0},
+                splits=([d.date().isoformat() for d, x in history["Stock Splits"].items() if x]
+                        if "Stock Splits" in history else None),
+                source="yfinance history(10y) Close")
+
+
+def market_metrics(rows, market):
+    prices = {}
+    for day, price in market["close"].items():
+        prices.setdefault(day[:4], []).append(Decimal(str(price)))
+    out = {}
+    per = []
+    for end, eps in observed(rows, "eps"):
+        year = end[:4]
+        # A later split may have been reflected retrospectively in the filing.
+        if (eps > 0 and year in prices and market["splits"] is not None
+                and not any(day >= year+"-01-01" for day in market["splits"])):
+            per.append((end, sum(prices[year])/len(prices[year])/eps))
+    record(out, "10年平均PER_赤字除", per, lambda v: sum(x for _, x in v)/len(v))
+    cap = (sum(map(sum, prices.values()))*market["shares"]/len(market["close"])
+           if prices else 0)
+    for name, amounts in (
+        ("10年自社株買い利回り_pct", [(end, abs(q)) for end, q in observed(rows, "buy")]),
+        ("10年平均還元利回り_pct", [(end, total) for end, _, total in payouts(rows)]),
+    ):
+        valid = [(end, x) for end, x in amounts if cap > 0 and end[:4] in prices]
+        record(out, name, valid, lambda v: 100*sum(x for _, x in v)/len(v)/cap)
+    return out

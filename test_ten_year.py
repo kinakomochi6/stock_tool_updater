@@ -67,3 +67,18 @@ def test_comparatives():
     assert out["10年平均総還元額_億_年数"] == 5
     assert out["10年平均総還元額_億"] == 4
     assert out["10年自社株買い比率_pct"] == 25
+
+
+def test_prices():
+    rows = t.periods(reports(2))[0]
+    for row, eps in zip(rows, [2, -1]):
+        row["facts"] = dict(eps=dict(value=eps), buy=dict(value=-10), dividend=dict(value=-20))
+    market = dict(close={"2024-12-01": 10, "2025-01-01": 30}, shares=10, splits=[])
+    out = t.market_metrics(rows, market)
+    assert out["10年平均PER_赤字除"] == 15
+    assert out["10年平均PER_赤字除_年数"] == 1
+    assert out["10年自社株買い利回り_pct"] == 5
+    assert out["10年平均還元利回り_pct"] == 15
+    out = t.market_metrics(rows, dict(market, shares=0, splits=["2025-01-02"]))
+    assert out["10年平均PER_赤字除"] is None
+    assert out["10年平均還元利回り_pct"] is None
