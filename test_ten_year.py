@@ -35,3 +35,16 @@ def test_chain_and_versions():
     assert len(t.periods(reports()[:2]+reports()[3:])[0]) == 2
     with pytest.raises(ValueError):
         t.periods(reports()+[dict(reports()[0], docID="other")])
+
+
+@pytest.mark.parametrize("basis,label", [("Japan GAAP", "経常利益"), ("IFRS", "税引前利益(IFRS)")])
+def test_earnings(basis, label):
+    tags = [(*v[:3], values) for v, values in zip(t.summary(basis, "group").values(),
+            [[0, -1], [-200000000], ["1.25", 0]])]
+    rows = t.collect(reports(3), lambda d: package(d, tags, basis), t.summary)
+    out = t.earnings(rows)
+    assert out["10年赤字率_pct"] == 50 and out["10年赤字率_pct_年数"] == 2
+    assert out["10年最低経常利益_億"] == -2 and out["10年最低経常利益_基準"] == label
+    assert rows[0]["facts"]["eps"]["value"] == "1.25"
+    from history_v5 import partition
+    assert partition(out)["ten_year"] == out

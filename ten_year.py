@@ -103,3 +103,44 @@ def stage_periods(batch, issuer_ref, rows):
         vid = digest(version)
         batch.set(period.collection("versions").document(vid), version)
         batch.set(period, {"selected": vid})
+
+
+def summary(basis, scope):
+    if basis == "Japan GAAP":
+        income = "ProfitLossAttributableToOwnersOfParent" if scope == "group" else "NetIncomeLoss"
+        ordinary = "OrdinaryIncomeLoss"
+        eps = "BasicEarningsLossPerShare"
+    elif basis == "IFRS":
+        income = "ProfitLossAttributableToOwnersOfParentIFRS" if scope == "group" else "ProfitLossIFRS"
+        ordinary = "ProfitLossBeforeTaxIFRS"
+        eps = "BasicEarningsLossPerShareIFRS"
+    else:
+        return {}
+    return {key: ("jpcrp", tag+"SummaryOfBusinessResults",
+                  "JPYPerShares" if key == "eps" else "JPY", 5)
+            for key, tag in dict(income=income, ordinary=ordinary, eps=eps).items()}
+
+
+def observed(rows, *keys):
+    for row in rows:
+        if row["normal"] and all(k in row["facts"] and k not in row["issues"] for k in keys):
+            yield (row["end"], *(Decimal(row["facts"][k]["value"]) for k in keys))
+
+
+def record(out, name, values, compute):
+    result = compute(values) if values else None
+    out[name] = float(result) if result is not None else None
+    out[name+"_年数"] = len(values)
+    print("[十年集計]", name, values, result)
+
+
+def earnings(rows):
+    out = {}
+    record(out, "10年赤字率_pct", list(observed(rows, "income")),
+           lambda v: Decimal(100)*sum(x < 0 for _, x in v)/len(v))
+    values = list(observed(rows, "ordinary"))
+    record(out, "10年最低経常利益_億", values, lambda v: min(x for _, x in v)/10**8)
+    out["10年最低経常利益_基準"] = (
+        {"Japan GAAP": "経常利益", "IFRS": "税引前利益(IFRS)"}[rows[0]["basis"]]
+        if values else "欠測")
+    return out
