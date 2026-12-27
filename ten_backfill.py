@@ -69,6 +69,8 @@ def signature(code, reports):
 
 
 def publish(db, ref, previous, code, reports, rows, market):
+    if not market["close"]:
+        raise ValueError("empty market series")
     out = earnings(rows) | operations(rows) | market_metrics(rows, market)
     if set(out) != set(FIELDS["ten_year"]):
         raise ValueError("ownership mismatch")
@@ -78,7 +80,8 @@ def publish(db, ref, previous, code, reports, rows, market):
     batch.set(ref.collection("markets").document(mid), market)
     state = dict(code=code, reports=reports, market=mid, applied=signature(code, reports),
                  revision=(previous.to_dict() or {}).get("revision", 0)+1,
-                 periods=[dict(end=r["end"], version=digest(dict(r, extractor=1))) for r in rows])
+                 periods=[dict(end=r["end"], key="_".join(r[k] for k in ("start", "end", "scope", "basis")),
+                               version=digest(dict(r, extractor=1))) for r in rows])
     if previous.exists:
         batch.update(ref, state, option=db.write_option(last_update_time=previous.update_time))
     else:
@@ -93,6 +96,8 @@ def process(db, code, issuer, reports, download, prices, apply=False):
     saved = previous.to_dict() or {}
     if saved.get("code", code) != code:
         raise ValueError("issuer changed")
+    if saved.get("reports") and saved["reports"][0]["periodEnd"] > reports[0]["periodEnd"]:
+        raise ValueError("stale backfill")
     if apply and saved.get("applied") == signature(code, reports):
         return "処理済み"
     rows = annual_series(reports, download)

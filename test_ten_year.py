@@ -124,3 +124,22 @@ def test_day_resume(monkeypatch):
                              resultset=dict(count=0)), results=[])
     assert b.index_days(db, [day], lambda _: (raw, ""), True) == []
     assert ref.set.call_args.args[0]["status"] == "empty"
+
+
+def test_maintenance(monkeypatch):
+    import ten_maintenance as m
+    monkeypatch.delenv("TEN_YEAR_MAINTENANCE", raising=False)
+    m.main()
+    docs = [dict(r, edinetCode="E12345", secCode="12340", withdrawalStatus="0",
+                 disclosureStatus="0", docTypeCode="120", xbrlFlag="1") for r in reports(11)]
+    args = ("1234", "E12345")
+    assert m.extension(docs[1:], docs[1:2], *args) is None
+    assert m.extension(docs[1:], docs[:1], *args) == docs
+    with pytest.raises(ValueError):
+        m.extension(docs[1:], [dict(docs[1], withdrawalStatus="1")], *args)
+    fetch = MagicMock(side_effect=lambda d: package(d, [("jppfs", "OperatingIncome", "JPY", [1])]))
+    previous = t.annual_series(docs[1:], fetch)
+    fetch.reset_mock()
+    rows = m.extend_rows(previous, docs, fetch)
+    fetch.assert_called_once_with("2025")
+    assert len(rows) == 10 and rows[-1]["end"] == "2016-12-31"
