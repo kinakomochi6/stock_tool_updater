@@ -65,5 +65,32 @@ def test_dividend_yield_guard_preserves_filing(dps, expected):
     row["facts"] = {"dps": {"value": dps}, "payout": {"value": "2.1"}}
     values = t.display_values(row, {"splits": [], "unadjusted": {row["end"]: 100}})
     assert values.get("配当利回り_pct") == expected
-    assert values["配当性向_pct"] == 210
+    assert values["配当性向_開示値_pct"] == 210
+    assert "配当性向_pct" not in values
     assert values["DPS"] == float(dps)
+
+
+@pytest.mark.parametrize("eps,dps,expected", [
+    (80, 20, 25), (0, 20, None), (-1, 20, None), (80, 0, None),
+    (80, -1, None), (10, 20, 200), (10, "20.001", None),
+])
+def test_consolidated_payout(eps, dps, expected):
+    row = t.periods(reports(1))[0][0]
+    row.update(scope="group", facts={"eps": {"value": eps}, "dps": {"value": dps}})
+    assert t.display_values(row, {"splits": []}).get("配当性向_pct") == expected
+    assert t.consolidated_payout(row, {"splits": None}) is None
+    assert t.consolidated_payout(dict(row, scope="solo"), {"splits": []}) is None
+
+
+def test_payout_split_basis():
+    row = t.periods(reports(1))[0][0]
+    row.update(scope="group", facts={"eps": {"value": 40}, "dps": {"value": 20}},
+               eps_sources=[dict(value=40, end="2026-12-31", filed="2027-03-01")])
+    def market(day):
+        return dict(splits=[day], split_ratios={day: 2})
+    assert t.consolidated_payout(row, market("2025-06-01")) is None
+    assert t.consolidated_payout(row, market("2026-06-01")) == 25
+    row["eps_sources"].append(dict(value=80, end=row["end"], filed="2026-03-01"))
+    row["issues"]["eps"] = "conflicting reports"
+    assert t.consolidated_payout(row, market("2026-06-01")) == 25
+    assert t.consolidated_payout(row, market("2026-02-01")) is None

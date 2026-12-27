@@ -183,7 +183,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 6
+EXTRACTOR = 7
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -330,13 +330,17 @@ def market_snapshot(ticker, as_of):
         return {d.date().isoformat(): float(x) for d, x in history[column].dropna().items()
                 if isfinite(x) and x > 0}
 
+    return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
+                close=prices("Adj Close"), unadjusted=prices("Close"),
+                **split_history(history),
+                source="yfinance history(10y) Adj Close and Close")
+
+
+def split_history(history):
     ratios = None
     if "Stock Splits" in history and not history["Stock Splits"].isna().any():
         ratios = {d.date().isoformat(): float(x) for d, x in history["Stock Splits"].items() if x}
-    return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
-                close=prices("Adj Close"), unadjusted=prices("Close"),
-                splits=list(ratios) if ratios is not None else None, split_ratios=ratios,
-                source="yfinance history(10y) Adj Close and Close")
+    return dict(splits=list(ratios) if ratios is not None else None, split_ratios=ratios)
 
 
 def comparable_eps(row, market):
@@ -400,7 +404,7 @@ def market_metrics(rows, market):
 
 LABELS = {
     "income": "純利益_億", "eps": "EPS", "diluted": "希薄化後EPS", "bps": "BPS",
-    "dps": "DPS", "interim": "中間配当", "payout": "配当性向_pct", "roe": "ROE_pct",
+    "dps": "DPS", "interim": "中間配当", "payout": "配当性向_開示値_pct", "roe": "ROE_pct",
     "equity_ratio": "自己資本比率_pct", "sales": "売上高_億", "comprehensive": "包括利益_億",
     "assets": "総資産_億", "equity": "純資産_億", "owners": "親会社所有者帰属持分_億",
     "operating_cf": "営業CF_億", "investing_cf": "投資CF_億", "financing_cf": "財務CF_億",
@@ -421,6 +425,32 @@ def closing_price(row, market):
         if price and isfinite(price) and price > 0:
             return day, Decimal(str(price))
     return None, None
+
+
+def consolidated_payout(row, market):
+    """Return a percent on the fiscal year-end share basis, or None."""
+    splits = market.get("splits")
+    if not row["normal"] or row.get("scope") != "group" or splits is None:
+        return None
+    # Annual DPS can combine payments on different bases within the fiscal year.
+    if any(row["start"] <= day <= row["end"] for day in splits):
+        return None
+    dps = effective_values(row).get("dps")
+    if dps is None or dps <= 0:
+        return None
+    eps = comparable_eps(row, market)
+    if eps is None or eps <= 0:
+        return None
+    # PER uses today's share basis. Reverse subsequent splits for historical DPS.
+    for day in splits:
+        if day > row["end"]:
+            ratio = market.get("split_ratios", {}).get(day)
+            if not ratio or not isfinite(ratio) or ratio <= 0:
+                return None
+            eps *= Decimal(str(ratio))
+    if dps <= 2 * eps:
+        return 100 * dps / eps
+    return None
 
 
 def display_values(row, market):
@@ -450,6 +480,9 @@ def display_values(row, market):
         if total:
             values["自社株買い比率_pct"] = 100*values["自社株買い_億"]/total
 
+    payout = consolidated_payout(row, market)
+    if payout is not None:
+        values["配当性向_pct"] = payout
     day, price = closing_price(row, market)
     if price:
         values["株価"] = price
