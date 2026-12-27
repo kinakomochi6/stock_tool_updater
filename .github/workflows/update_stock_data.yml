@@ -184,6 +184,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  ten_year_maintenance:
+    needs: index_once
+    if: ${{ github.event_name == 'schedule' && vars.TEN_YEAR_MAINTENANCE == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency: ten-year-backfill
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --require-hashes -r requirements-ci.lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-days-scheduled
+          path: snapshot
+      - run: python -u ten_maintenance.py
+        env:
+          TEN_YEAR_MAINTENANCE: ${{ vars.TEN_YEAR_MAINTENANCE }}
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+          FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+
   plan_once:
     needs: index_once
     runs-on: ubuntu-latest
