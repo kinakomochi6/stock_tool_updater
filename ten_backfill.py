@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from edinet_delta import checked, dates
 from history_v5 import FIELDS
-from ten_year import (annual_series, digest, earnings, market_metrics,
+from ten_year import (EXTRACTOR, annual_series, digest, display_json, earnings, market_metrics,
                       market_snapshot, operations, stage_periods)
 
 
@@ -65,15 +65,21 @@ def select(docs, code, mapping):
 
 
 def signature(code, reports):
-    return digest([1, code, reports])
+    return digest([EXTRACTOR, code, reports])
 
 
-def publish(db, ref, previous, code, reports, rows, market):
+def outputs(rows, market):
     if not market["close"]:
         raise ValueError("empty market series")
     out = earnings(rows) | operations(rows) | market_metrics(rows, market)
+    out["年次系列_json"] = display_json(rows, market)
     if set(out) != set(FIELDS["ten_year"]):
         raise ValueError("ownership mismatch")
+    return out
+
+
+def publish(db, ref, previous, code, reports, rows, market):
+    out = outputs(rows, market)
     batch = db.batch()
     stage_periods(batch, ref, rows)
     mid = digest(market)
@@ -81,7 +87,7 @@ def publish(db, ref, previous, code, reports, rows, market):
     state = dict(code=code, reports=reports, market=mid, applied=signature(code, reports),
                  revision=(previous.to_dict() or {}).get("revision", 0)+1,
                  periods=[dict(end=r["end"], key="_".join(r[k] for k in ("start", "end", "scope", "basis")),
-                               version=digest(dict(r, extractor=1))) for r in rows])
+                               version=digest(dict(r, extractor=EXTRACTOR))) for r in rows])
     if previous.exists:
         batch.update(ref, state, option=db.write_option(last_update_time=previous.update_time))
     else:
@@ -107,7 +113,7 @@ def process(db, code, issuer, reports, download, prices, apply=False):
     if apply:
         publish(db, ref, previous, code, reports, rows, market)
         return "保存"
-    print(earnings(rows) | operations(rows) | market_metrics(rows, market))
+    print(outputs(rows, market))
     return "試算"
 
 

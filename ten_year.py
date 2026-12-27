@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
+from math import isfinite
 import json
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -42,7 +43,7 @@ def read_report(payload):
     basis = dei["AccountingStandardsDEI"]
     scope = {"true": "group", "1": "group", "false": "solo", "0": "solo"}[
         dei["WhetherConsolidatedFinancialStatementsArePreparedDEI"]]
-    contexts = {c.attrib["id"]: (c.findtext(".//{*}startDate"), c.findtext(".//{*}endDate"))
+    contexts = {c.attrib["id"]: (c.findtext(".//{*}startDate"), c.findtext(".//{*}endDate") or c.findtext(".//{*}instant"))
                 for c in root.findall("{*}context")}
     return basis, scope, contexts, root
 
@@ -62,30 +63,48 @@ def collect(reports, download, selectors, offsets=(0, 5)):
         if (basis, scope) != (rows[0]["basis"], rows[0]["scope"]):
             rows[offset]["issues"][doc] = "basis/scope change"
             continue
+        index = {}
+        for f in root:
+            if (f.text and f.get("contextRef") and
+                    f.get("{http://www.w3.org/2001/XMLSchema-instance}nil") not in ("true", "1")):
+                index.setdefault((f.get("contextRef"), f.tag.split("}")[-1]), []).append(f)
         for i, row in enumerate(rows[offset:offset+5]):
-            ctx = f"Prior{i}YearDuration" if i else "CurrentYearDuration"
-            if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
-                ctx += "_NonConsolidatedMember"
-            if contexts.get(ctx) != (row["start"], row["end"]):
-                row["issues"][doc] = "missing or mismatched period"
-                continue
+            prefix = f"Prior{i}Year" if i else "CurrentYear"
             for key, (taxonomy, tag, unit, depth) in selectors(basis, scope).items():
-                if i >= depth:
+                # Preserve the original cross-report checks for the three aggregate inputs.
+                extra_summary = depth == 5 and key not in ("income", "ordinary", "eps")
+                if i >= depth or (extra_summary and offset not in (0, 5)):
                     continue
-                values = {Decimal(f.text.strip()) for f in root
-                          if f.get("contextRef") == ctx and f.get("unitRef") == unit
-                          and f.tag.endswith("}"+tag) and "/"+taxonomy+"/" in f.tag
-                          and f.text and f.get("{http://www.w3.org/2001/XMLSchema-instance}nil")
-                          not in ("true", "1")}
+                instant = key in INSTANT
+                ctx = prefix + ("Instant" if instant else "Duration")
+                solo = ctx+"_NonConsolidatedMember"
+                if (scope == "solo" and solo in contexts) or (scope == "group" and key in PARENT):
+                    ctx = solo
+                expected = (None if instant else row["start"], row["end"])
+                if contexts.get(ctx) != expected:
+                    if key not in row["facts"]:
+                        row["issues"].setdefault(key, "missing or mismatched period")
+                    continue
+                if row["issues"].get(key) == "missing or mismatched period":
+                    del row["issues"][key]
+                matches = [f for f in index.get((ctx, tag), ())
+                           if "/"+taxonomy+"/" in f.tag and
+                           (f.get("unitRef") == unit or
+                            (key == "employees" and f.get("unitRef") == "pure"))]
+                try:
+                    values = {Decimal(f.text.strip()) for f in matches}
+                except ArithmeticError:
+                    row["issues"][key] = "invalid number"
+                    continue
                 if not values:
                     continue
                 value = next(iter(values))
                 if (len(values) != 1 or not value.is_finite() or
-                        (unit == "JPY" and value != value.to_integral_value())):
+                        (unit in ("JPY", "shares", "employees") and value != value.to_integral_value())):
                     row["issues"][key] = "invalid or conflicting facts"
                     continue
-                amount = int(value) if unit == "JPY" else str(value)
-                fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=unit,
+                amount = int(value) if unit in ("JPY", "shares", "employees") else str(value)
+                fact = dict(value=amount, docID=doc, context=ctx, tag=tag, unit=matches[0].get("unitRef"),
                             sha256=checksum)
                 previous = row["facts"].get(key)
                 if previous and Decimal(previous["value"]) != value:
@@ -96,11 +115,14 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
+EXTRACTOR = 2
+
+
 def stage_periods(batch, issuer_ref, rows):
     for row in rows:
         key = "_".join(row[k] for k in ("start", "end", "scope", "basis"))
         period = issuer_ref.collection("periods").document(key)
-        version = dict(row, extractor=1)
+        version = dict(row, extractor=EXTRACTOR)
         vid = digest(version)
         batch.set(period.collection("versions").document(vid), version)
         batch.set(period, {"selected": vid})
@@ -117,9 +139,34 @@ def summary(basis, scope):
         eps = "BasicEarningsLossPerShareIFRS"
     else:
         return {}
-    return {key: ("jpcrp", tag+"SummaryOfBusinessResults",
-                  "JPYPerShares" if key == "eps" else "JPY", 5)
-            for key, tag in dict(income=income, ordinary=ordinary, eps=eps).items()}
+    ifrs = basis == "IFRS"
+    suffix = "IFRS" if ifrs else ""
+    tags = dict(income=income, ordinary=ordinary, eps=eps,
+                diluted="DilutedEarningsLossPerShareIFRS" if ifrs else "DilutedEarningsPerShare",
+                bps="EquityToAssetRatioIFRS" if ifrs else "NetAssetsPerShare",
+                equity_ratio="RatioOfOwnersEquityToGrossAssetsIFRS" if ifrs else "EquityToAssetRatio",
+                roe="RateOfReturnOnEquity"+suffix, reported_per="PriceEarningsRatio"+suffix,
+                sales="RevenueIFRS" if ifrs else "NetSales",
+                comprehensive="ComprehensiveIncome"+suffix, assets="TotalAssets"+suffix,
+                equity="TotalEquityIFRS" if ifrs else "NetAssets",
+                cash="CashAndCashEquivalents"+suffix, employees="NumberOfEmployees",
+                dps="DividendPaidPerShare", interim="InterimDividendPaidPerShare",
+                payout="PayoutRatio", capital="CapitalStock", shares="TotalNumberOfIssuedShares")
+    if ifrs:
+        tags["owners"] = "EquityAttributableToOwnersOfParentIFRS"
+    for activity in ("Operating", "Investing", "Financing"):
+        prefix = "CashFlowsFromUsedIn" if ifrs else "NetCashProvidedByUsedIn"
+        tags[activity.lower()+"_cf"] = prefix+activity+"Activities"+suffix
+    return {key: ("jpcrp", tag+"SummaryOfBusinessResults", UNITS.get(key, "JPY"), 5)
+            for key, tag in tags.items()}
+
+
+PARENT = {"dps", "interim", "payout", "capital", "shares"}
+INSTANT = {"assets", "equity", "owners", "cash", "bps", "equity_ratio",
+           "employees", "capital", "shares"}
+UNITS = {**dict.fromkeys(("eps", "bps", "diluted", "dps", "interim"), "JPYPerShares"),
+         **dict.fromkeys(("roe", "equity_ratio", "reported_per", "payout"), "pure"),
+         "shares": "shares", "employees": "employees"}
 
 
 def observed(rows, *keys):
@@ -166,7 +213,7 @@ def annual_series(reports, download):
     # Cover two five-period blocks, sharing the overlap at T-5.
     rows = collect(reports, download, statements, (0, 2, 4, 5, 7, 9))
     for row in rows:
-        for key in ("income", "ordinary", "eps", "operating", "buy", "dividend"):
+        for key in statements(row["basis"], row["scope"]):
             if key not in row["facts"]:
                 row["issues"].setdefault(key, "missing")
     return rows
@@ -191,15 +238,19 @@ def operations(rows):
 
 
 def market_snapshot(ticker, as_of):
-    history = ticker.history(period="10y")
+    history = ticker.history(period="10y", auto_adjust=False)
     if history.empty:
         raise ValueError("empty market history")
+
+    def prices(column):
+        return {d.date().isoformat(): float(x) for d, x in history[column].dropna().items()
+                if isfinite(x) and x > 0}
+
     return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
-                close={d.date().isoformat(): float(x) for d, x in history["Close"].dropna().items()
-                       if x > 0},
+                close=prices("Adj Close"), unadjusted=prices("Close"),
                 splits=([d.date().isoformat() for d, x in history["Stock Splits"].items() if x]
                         if "Stock Splits" in history else None),
-                source="yfinance history(10y) Close")
+                source="yfinance history(10y) Adj Close and Close")
 
 
 def market_metrics(rows, market):
@@ -224,3 +275,79 @@ def market_metrics(rows, market):
         valid = [(end, x) for end, x in amounts if cap > 0 and end[:4] in prices]
         record(out, name, valid, lambda v: 100*sum(x for _, x in v)/len(v)/cap)
     return out
+
+
+LABELS = {
+    "income": "純利益_億", "eps": "EPS", "diluted": "希薄化後EPS", "bps": "BPS",
+    "dps": "DPS", "interim": "中間配当", "payout": "配当性向_pct", "roe": "ROE_pct",
+    "equity_ratio": "自己資本比率_pct", "sales": "売上高_億", "comprehensive": "包括利益_億",
+    "assets": "総資産_億", "equity": "純資産_億", "owners": "親会社所有者帰属持分_億",
+    "operating_cf": "営業CF_億", "investing_cf": "投資CF_億", "financing_cf": "財務CF_億",
+    "cash": "現金同等物_億", "capital": "資本金_億", "shares": "発行済株式数",
+    "employees": "従業員数", "operating": "営業利益_億", "buy": "自社株買い_億",
+    "dividend": "配当支払額_億",
+}
+
+
+def closing_price(row, market):
+    splits = market.get("splits")
+    if splits is None or any(day >= row["start"] for day in splits):
+        return None, None
+    end = date.fromisoformat(row["end"])
+    for lag in range(8):
+        day = (end-timedelta(days=lag)).isoformat()
+        price = market.get("unadjusted", {}).get(day)
+        if price and isfinite(price) and price > 0:
+            return day, Decimal(str(price))
+    return None, None
+
+
+def display_values(row, market):
+    if not row["normal"]:
+        return {}
+    facts = {k: Decimal(f["value"]) for k, f in row["facts"].items() if k not in row["issues"]}
+    values = {}
+    for key, value in facts.items():
+        if key == "ordinary":
+            label = "税引前利益_億" if row["basis"] == "IFRS" else "経常利益_億"
+        elif key in LABELS:
+            label = LABELS[key]
+        else:
+            continue
+        if key in ("buy", "dividend"):
+            value = abs(value)
+        if label.endswith("_億"):
+            value /= 10**8
+        elif label.endswith("_pct"):
+            value *= 100
+        values[label] = value
+    if "assets" in facts and "equity" in facts:
+        values["負債_億"] = values["総資産_億"]-values["純資産_億"]
+    if "buy" in facts and "dividend" in facts:
+        total = values["自社株買い_億"]+values["配当支払額_億"]
+        values["総還元額_億"] = total
+        if total:
+            values["自社株買い比率_pct"] = 100*values["自社株買い_億"]/total
+
+    day, price = closing_price(row, market)
+    if price:
+        values["株価"] = price
+        for ratio, key in (("PER", "eps"), ("PBR", "bps")):
+            if facts.get(key, 0) > 0:
+                values[ratio] = price/facts[key]
+        if "dps" in facts:
+            values["配当利回り_pct"] = 100*facts["dps"]/price
+        if facts.get("shares", 0) > 0:
+            cap = price*facts["shares"]/10**8
+            values["時価総額_億"] = cap
+            for label, amount in (("自社株買い利回り_pct", "自社株買い_億"),
+                                  ("還元利回り_pct", "総還元額_億")):
+                if amount in values:
+                    values[label] = 100*values[amount]/cap
+    print("[年次算出]", row["end"], day, values)
+    return {k: int(v) if v == v.to_integral_value() else float(v) for k, v in values.items()}
+
+
+def display_json(rows, market):
+    series = {row["end"]: display_values(row, market) for row in reversed(rows[:10])}
+    return json.dumps(series, ensure_ascii=False, allow_nan=False, separators=(",", ":"))

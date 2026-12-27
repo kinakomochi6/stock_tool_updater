@@ -5,7 +5,7 @@ import os
 from zoneinfo import ZoneInfo
 
 from ten_backfill import annual_docs, market_snapshot, publish, select
-from ten_year import collect, digest, periods, statements
+from ten_year import EXTRACTOR, collect, digest, periods, statements
 
 
 def extension(old, events, code, issuer):
@@ -65,7 +65,8 @@ def maintain(db, events, download, prices):
                 version = period.collection("versions").document(entry["version"]).get().to_dict()
                 if digest(version) != entry["version"]:
                     raise ValueError("invalid version")
-                version.pop("extractor")
+                if version.pop("extractor", None) != EXTRACTOR:
+                    raise ValueError("backfill required for old extractor")
                 previous.append(version)
             rows = extend_rows(previous, reports, download)
             publish(db, ref, snap, code, reports, rows, prices(code))
