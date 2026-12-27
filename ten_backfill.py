@@ -131,15 +131,15 @@ def main():
     docs = index_days(db, dates(today-timedelta(days=3650), today-timedelta(days=1)),
                       app.fetch_edinet_day_json, apply)
     failures = []
-    start = time.monotonic()
     for i, code in enumerate(codes, 1):
+        start = time.monotonic()
         try:
             issuer, reports = select(docs, code, mapping)
             status = process(db, code, issuer, reports, app.download_edinet_zip,
                              lambda c: market_snapshot(app.yf.Ticker(c+".T"), today.isoformat()), apply)
         except Exception as exc:
             failures.append(code)
-            status = "保留 "+type(exc).__name__
+            status = f"保留 {type(exc).__name__}: {' '.join(str(exc).splitlines())}"
         print(f"{i}/{len(codes)} {code} {status} {time.monotonic()-start:.1f}s", flush=True)
     if failures:
         raise RuntimeError(f"要再確認 {failures}")

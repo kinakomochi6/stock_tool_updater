@@ -143,3 +143,16 @@ def test_maintenance(monkeypatch):
     rows = m.extend_rows(previous, docs, fetch)
     fetch.assert_called_once_with("2025")
     assert len(rows) == 10 and rows[-1]["end"] == "2016-12-31"
+
+
+def test_failure_status(monkeypatch, capsys):
+    import sys
+    import ten_backfill as b
+    app = MagicMock()
+    app.load_edinet_code_map.return_value = {"1234": {"E12345"}}
+    monkeypatch.setitem(sys.modules, "firebase_master_test", app)
+    monkeypatch.setenv("CODES", "1234")
+    monkeypatch.setattr(b, "index_days", lambda *_: [])
+    with pytest.raises(RuntimeError, match="1234"):
+        b.main()
+    assert "1234 保留 ValueError: no annual reports" in capsys.readouterr().out
