@@ -85,7 +85,7 @@ def compatibility_rows(days,searcher):
             yield dict(date=day,fileDate=day, seqNumber=r['seqNumber'], parentDocID=r.get('parentDocID'), disclosureStatus=r.get('disclosureStatus'), docInfoEditStatus=r.get('docInfoEditStatus'), opeDateTime=r.get('opeDateTime'), secCode=str(r.get('secCode','')),edinetCode=str(r.get('edinetCode','')),
                        filerName=r.get('filerName',''),docID=r['docID'],
                        docDescription=r.get('docDescription',''),docTypeCode=str(r.get('docTypeCode','')),
-                       xbrlFlag=str(r.get('xbrlFlag','')),periodEnd=searcher._period_end_for_document(r),
+                       xbrlFlag=str(r.get('xbrlFlag','')),periodStart=r.get('periodStart'),periodEnd=searcher._period_end_for_document(r),
                        submitDateTime=str(r.get('submitDateTime') or ''),
                        withdrawalStatus=str(r.get('withdrawalStatus') or ''))
 
