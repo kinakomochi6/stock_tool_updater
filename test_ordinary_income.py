@@ -6,7 +6,7 @@ import pytest
 import firebase_master_test as app
 
 
-def report(values, standard="Japan GAAP", consolidated="true", standalone=-90):
+def report(values, standard="Japan GAAP", consolidated="true", standalone=-90, pretax=()):
     def fact(context, value):
         return (f'<p:OrdinaryIncomeLossSummaryOfBusinessResults contextRef="{context}" '
                 f'unitRef="JPY">{value * 100000000}</p:OrdinaryIncomeLossSummaryOfBusinessResults>')
@@ -15,6 +15,10 @@ def report(values, standard="Japan GAAP", consolidated="true", standalone=-90):
     for i, value in enumerate(values):
         if value is not None:
             facts += fact(f"Prior{i}YearDuration" if i else "CurrentYearDuration", value)
+    for i, value in enumerate(pretax):
+        context = f"Prior{i}YearDuration" if i else "CurrentYearDuration"
+        facts += (f'<p:ProfitLossBeforeTaxIFRSSummaryOfBusinessResults contextRef="{context}" '
+                  f'unitRef="JPY">{value * 100000000}</p:ProfitLossBeforeTaxIFRSSummaryOfBusinessResults>')
     xml = f"""<xbrl xmlns:p="http://disclosure.edinet-fsa.go.jp/taxonomy/jpcrp/2025/jpcrp_cor"
                    xmlns:d="http://disclosure.edinet-fsa.go.jp/taxonomy/jpdei/2025/jpdei_cor">
         <d:AccountingStandardsDEI>{standard}</d:AccountingStandardsDEI>
@@ -54,7 +58,7 @@ def test_cache_is_bound_to_report(monkeypatch):
     assert data["4年最低経常利益_億"] == 2
     failed = {}
     app.apply_ordinary_income(failed, {}, "B", saved, b"broken")
-    assert failed == {"4年最低経常利益_億": 0}
+    assert failed == {"4年最低経常利益_億": 0, "4年最低経常利益_基準": "欠測"}
 
 
 @pytest.fixture
@@ -86,3 +90,24 @@ def test_operating_revenue_never_fills_missing_profit(ticker_data):
     assert ticker_data(rows)["4年最低営業利益_億"] == 0
     rows["Operating Income"] = [None, 5e8]
     assert ticker_data(rows)["4年最低営業利益_億"] == 5
+
+
+@pytest.mark.parametrize("standard, ordinary, pretax, minimum, basis", [
+    ("IFRS", [-80], [7, 4, -3, 2, -99], -3, "税引前利益(IFRS)"),
+    ("Japan GAAP", [5, 0], [-10], 0, "経常利益"),
+    ("Japan GAAP", [], [7], 0, "欠測"),
+    ("IFRS", [], [], 0, "欠測"),
+])
+def test_income_basis(standard, ordinary, pretax, minimum, basis, monkeypatch):
+    old = {app.ORDINARY_CACHE_FIELD: {"doc_id": "A", "yen": []}}
+    data = {}
+    app.apply_ordinary_income(data, {}, "A", old, report(ordinary, standard, pretax=pretax))
+    assert data["4年最低経常利益_億"] == minimum
+    assert data["4年最低経常利益_基準"] == basis
+    assert data[app.ORDINARY_CACHE_FIELD]["basis"] == basis
+
+    monkeypatch.setattr(app, "download_edinet_zip", lambda _: pytest.fail("cache miss"))
+    reused = {}
+    app.apply_ordinary_income(reused, {}, "A", data, None)
+    assert reused["4年最低経常利益_億"] == minimum
+    assert reused["4年最低経常利益_基準"] == basis

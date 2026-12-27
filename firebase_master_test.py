@@ -6120,7 +6120,7 @@ def empty_financial_data(price=0, market_cap_oku=0):
         "4年平均PER_赤字除": 0, "時価総額_億": market_cap_oku, "4年赤字率_pct": 0,
         "4年自社株買い利回り_pct": 0, "4年平均自社株買い_億": 0, "4年平均総還元額_億": 0,
         "10年平均時価総額_億": 0, "4年平均還元利回り_pct": 0, "4年自社株買い比率_pct": 0,
-        "4年最低営業利益_億": 0, "4年最低経常利益_億": 0, "純資産_億": 0,
+        "4年最低営業利益_億": 0, "4年最低経常利益_億": 0, "4年最低経常利益_基準": "欠測", "純資産_億": 0,
         "10年増配率_pct": 0, "10年減配率_pct": 0, "配当性向_pct": 0,
     }
 
@@ -6150,8 +6150,14 @@ ORDINARY_CONTEXTS = ("CurrentYearDuration", "Prior1YearDuration",
                      "Prior2YearDuration", "Prior3YearDuration")
 
 
+INCOME_SERIES = {
+    "Japan GAAP": ("経常利益", "OrdinaryIncomeLossSummaryOfBusinessResults"),
+    "IFRS": ("税引前利益(IFRS)", "ProfitLossBeforeTaxIFRSSummaryOfBusinessResults"),
+}
+
+
 def annual_ordinary_incomes(payload):
-    """有報の主要な経営指標等の推移から直近4期の経常利益（円）を取得。"""
+    """有報の主要な経営指標等の推移から直近4期の利益の基準と金額（円）を取得。"""
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         name = next((n for n in archive.namelist()
                      if "PublicDoc/" in n and n.endswith(".xbrl")), None)
@@ -6161,12 +6167,18 @@ def annual_ordinary_incomes(payload):
             root = ET.parse(stream).getroot()
 
     dei = {}
-    amounts = {}
     for fact in root:
         namespace, _, tag = fact.tag.rpartition("}")
         if "/jpdei/" in namespace and tag.endswith("DEI"):
             dei[tag] = (fact.text or "").strip()
-        if ("/jpcrp/" not in namespace or tag != "OrdinaryIncomeLossSummaryOfBusinessResults"
+    standard = dei.get("AccountingStandardsDEI")
+    if standard not in INCOME_SERIES:
+        return "欠測", []
+    basis, element = INCOME_SERIES[standard]
+    amounts = {}
+    for fact in root:
+        namespace, _, tag = fact.tag.rpartition("}")
+        if ("/jpcrp/" not in namespace or tag != element
                 or fact.get("unitRef") != "JPY"
                 or fact.get("{http://www.w3.org/2001/XMLSchema-instance}nil") in ("true", "1")):
             continue
@@ -6175,38 +6187,41 @@ def annual_ordinary_incomes(payload):
         if amount is not None:
             amounts.setdefault(context, set()).add(amount)
 
-    if dei.get("AccountingStandardsDEI") != "Japan GAAP":
-        return []
     consolidated = dei.get("WhetherConsolidatedFinancialStatementsArePreparedDEI")
     if consolidated not in ("true", "1", "false", "0"):
-        return []
+        return "欠測", []
     suffix = ""
     if consolidated in ("false", "0") and any(
             c + "_NonConsolidatedMember" in amounts for c in ORDINARY_CONTEXTS):
         suffix = "_NonConsolidatedMember"
-    return [next(iter(values)) for c in ORDINARY_CONTEXTS
-            if len(values := amounts.get(c + suffix, ())) == 1]
+    series = [next(iter(values)) for c in ORDINARY_CONTEXTS
+              if len(values := amounts.get(c + suffix, ())) == 1]
+    return (basis if series else "欠測"), series
 
 
 def apply_ordinary_income(data, meta, doc_id, existing, payload):
-    """旧税引前利益は再利用しない。取得・解析失敗はキャッシュせず再試行する。"""
+    """基準のない旧キャッシュは再利用しない。取得・解析失敗はキャッシュせず再試行する。"""
     cached = (existing or {}).get(ORDINARY_CACHE_FIELD)
     values = []
+    basis = "欠測"
     series = cached.get("yen") if isinstance(cached, dict) else None
     if (doc_id and isinstance(series, list) and cached.get("doc_id") == doc_id
+            and cached.get("basis") in ([b for b, _ in INCOME_SERIES.values()] if series else ["欠測"])
             and len(series) <= 4 and all(isinstance(v, (float, int)) and np.isfinite(v)
                                          for v in series)):
-        values = series
+        basis, values = cached["basis"], series
     elif doc_id:
         try:
-            values = annual_ordinary_incomes(payload if payload is not None
-                                            else download_edinet_zip(doc_id))
+            if payload is None:
+                payload = download_edinet_zip(doc_id)
+            basis, values = annual_ordinary_incomes(payload)
         except (ValueError, ET.ParseError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
             print(f" -> [経常利益] {doc_id} 取得・解析失敗: {exc}")
         else:
-            data[ORDINARY_CACHE_FIELD] = {"doc_id": doc_id, "yen": values}
+            data[ORDINARY_CACHE_FIELD] = {"doc_id": doc_id, "basis": basis, "yen": values}
 
     # 他の年次最小値と同じく、欠測期を除外し全欠測は初期値0。
+    data["4年最低経常利益_基準"] = basis
     data["4年最低経常利益_億"] = round(min(values) / 100000000, 1) if values else 0
     if meta:
         reasons = meta.setdefault("reasons", [])
