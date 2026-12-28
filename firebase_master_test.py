@@ -2609,6 +2609,7 @@ OTHER_CATEGORIES = [
     "純資_その他純資産",
 ]
 OTHER_DELTA_WARNING_CAP = 100_000_000_000  # 1,000億円。大会社でも絶対額の大きなズレを見逃さない。
+BS_VERIFIED_BALANCE_RATIO_LIMIT = 0.003  # 運営者決定: 合計差は1億円と対象合計の0.3%の大きい方まで許容。
 BS_VERIFIED_RESIDUAL_LIMIT = 100_000_000  # 1億円以下はXBRLの丸め差として許容する。
 BS_QUARANTINE_RESIDUAL_LIMIT = 1_000_000_000  # 10億円超は既存B/Sを上書きしない。
 BS_QUARANTINE_RELATIVE_LIMIT = 0.10
@@ -4399,11 +4400,19 @@ def evaluate_bs_quality(totals, gap_diagnostics, warnings_list=None, section_fal
                 f"貸借・合計不一致: {worst_balance['label']} "
                 f"{worst_balance['difference'] / 1e8:,.3f}億円"
             )
-        elif difference > BS_VERIFIED_RESIDUAL_LIMIT:
-            reasons.append(
-                f"合計差が1億円超: {worst_balance['label']} "
-                f"{worst_balance['difference'] / 1e8:,.3f}億円"
-            )
+        else:
+            # 対象合計が異なるため、絶対差が最大の項目だけでは超過を見落とす。
+            excessive = [
+                item for item in balance_checks
+                if abs(item["difference"]) > BS_VERIFIED_RESIDUAL_LIMIT
+                and item["ratio"] > BS_VERIFIED_BALANCE_RATIO_LIMIT
+            ]
+            if excessive:
+                worst = max(excessive, key=lambda item: abs(item["difference"]))
+                reasons.append(
+                    f"合計差が1億円と対象合計の0.3%の両方を超過: {worst['label']} "
+                    f"{worst['difference'] / 1e8:,.3f}億円"
+                )
 
     if section_fallbacks:
         reasons.append("内訳不足のため合計値を未分類項目として保持")
