@@ -262,3 +262,42 @@ def test_ifrs_loss_and_conflicting_pretax_have_independent_denominators():
     assert out["10年赤字率_pct"] == pytest.approx(100/6)
     assert out["10年最低経常利益_億_年数"] == 5
     assert out["10年最低経常利益_億"] == 10/10**8
+
+
+def test_absent_dividend_requires_financing_cf_and_counts_in_average():
+    tags = [
+        ("jpcrp", "CashFlowsFromUsedInFinancingActivitiesIFRSSummaryOfBusinessResults",
+         "JPY", [-200000000, 0]),
+        ("jpigp", "PaymentsForPurchaseOfTreasurySharesFinCFIFRS", "JPY", [-200000000])]
+    rows = t.annual_series(reports(3), lambda d: package(d, tags if d == "2025" else [], "IFRS"))
+    market = dict(splits=[], unadjusted={row["end"]: 100 for row in rows})
+    for row in rows:
+        row["issues"].pop("shares", None)
+        row["facts"]["shares"] = dict(value=100000000)
+        assert "dividend" not in row["facts"]
+        assert "dividend_absent_in" in row
+    buy_only, neither, missing_cf = [t.display_values(row, market) for row in rows]
+    assert buy_only["配当支払額_億"] == 0
+    assert buy_only["総還元額_億"] == buy_only["自社株買い_億"] == 2
+    assert buy_only["還元利回り_pct"] == 2
+    assert neither["配当支払額_億"] == neither["自社株買い_億"] == 0
+    assert neither["総還元額_億"] == neither["還元利回り_pct"] == 0
+    assert "自社株買い比率_pct" not in neither
+    assert "配当支払額_億" not in missing_cf
+    out = t.operations(rows)
+    assert out["10年平均総還元額_億_年数"] == 2
+    assert out["10年平均総還元額_億"] == 1
+
+
+@pytest.mark.parametrize("unit,value", [("JPY", ""), ("USD", 1), ("JPY", "bad")])
+@pytest.mark.parametrize("basis,taxonomy,tag", [
+    ("Japan GAAP", "jppfs", "CashDividendsPaidFinCF"),
+    ("IFRS", "jpigp", "DividendsPaidToOwnersOfParentFinCFIFRS")])
+def test_invalid_dividend_is_not_zero(basis, taxonomy, tag, unit, value):
+    tags = [(*t.summary(basis, "group")["financing_cf"][:3], [1]),
+            (taxonomy, tag, unit, [value])]
+    row, = t.annual_series(reports(1), lambda d: package(d, tags, basis))
+    assert "financing_cf" in t.effective_values(row)
+    assert "dividend" in row["issues"]
+    assert "dividend_absent_in" not in row
+    assert "配当支払額_億" not in t.display_values(row, {})

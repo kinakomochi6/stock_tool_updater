@@ -146,13 +146,17 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                     if selected:
                         source = selected[0][0]
                         tag = matches[0].tag.split("}")[-1]
-                if key == "buy" and not matches:
-                    # A nil, empty or wrong-unit purchase is not an absent line.
-                    if any(f.get("contextRef") == ctx and f.tag.endswith("}"+tag)
-                           and "/"+taxonomy+"/" in f.tag for f in root):
-                        row["issues"][key] = "unusable purchase fact"
+                if key in ("buy", "dividend") and not matches:
+                    # Nil, empty or wrong-unit facts can be absent from the index.
+                    searched = {tag}
+                    if taxonomy == "jpigp":
+                        searched.update(IFRS_ALTERNATIVES.get(key, ()))
+                    if any(f.get("contextRef") == ctx and "/"+taxonomy+"/" in f.tag
+                           and f.tag.split("}")[-1] in searched for f in root):
+                        label = "purchase" if key == "buy" else "dividend"
+                        row["issues"][key] = f"unusable {label} fact"
                     else:
-                        row["buy_absent_in"] = doc
+                        row[f"{key}_absent_in"] = doc
                 try:
                     values = {Decimal(f.text.strip()) for f in matches}
                 except ArithmeticError:
@@ -183,7 +187,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 7
+EXTRACTOR = 8
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -240,9 +244,11 @@ UNITS = {**dict.fromkeys(("eps", "bps", "diluted", "dps", "interim"), "JPYPerSha
 def effective_values(row):
     facts = {k: Decimal(f["value"]) for k, f in row["facts"].items() if k not in row["issues"]}
     # Keep inferred amounts out of the source facts and their audit trail.
-    if ("buy_absent_in" in row and "financing_cf" in facts and "buy" not in row["facts"]
-            and row["issues"].get("buy") in (None, "missing")):
-        facts["buy"] = Decimal(0)
+    if "financing_cf" in facts:
+        for key in ("buy", "dividend"):
+            if (f"{key}_absent_in" in row and key not in row["facts"]
+                    and row["issues"].get(key) in (None, "missing")):
+                facts[key] = Decimal(0)
     return facts
 
 
