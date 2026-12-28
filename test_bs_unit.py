@@ -998,7 +998,7 @@ class BsQualityGateTests(unittest.TestCase):
         self.assertEqual(quality["status"], "quarantined")
         self.assertEqual(quality["missing_totals"], ["Assets"])
 
-    def test_large_but_immaterial_section_difference_is_partial(self):
+    def test_large_but_immaterial_section_difference_is_verified(self):
         totals = {
             **self.totals,
             "Assets": 10_000_000_000_000,
@@ -1012,8 +1012,45 @@ class BsQualityGateTests(unittest.TestCase):
 
         quality = evaluate_bs_quality(totals, {})
 
-        self.assertEqual(quality["status"], "partial")
+        self.assertEqual(quality["status"], "verified")
         self.assertTrue(quality["publish_bs_values"])
+
+    def test_asset_balance_tolerance(self):
+        for assets, difference, expected in [
+            (448_600_000_000, 250_000_000, "verified"),
+            (10_000_000_000, 80_000_000, "verified"),
+            (10_000_000_000, 200_000_000, "partial"),
+            (10_000_000_000, 100_000_000, "verified"),
+            (100_000_000_000, 300_000_000, "verified"),
+            (100_000_000_000, -300_000_001, "partial"),
+        ]:
+            with self.subTest(assets=assets, difference=difference):
+                totals = {
+                    "Assets": assets,
+                    "CurrentAssets": assets // 2,
+                    "NonCurrentAssets": assets // 2 - difference,
+                    "Liabilities": assets // 2,
+                    "CurrentLiabilities": assets // 4,
+                    "NonCurrentLiabilities": assets // 4,
+                    "NetAssets": assets // 2,
+                }
+                quality = evaluate_bs_quality(totals, {})
+                self.assertEqual(quality["status"], expected)
+                if expected == "verified":
+                    self.assertEqual(quality["reasons"], [])
+                else:
+                    self.assertIn("合計差", quality["reasons"][0])
+                    self.assertIn("0.3%", quality["reasons"][0])
+
+    def test_smaller_liability_difference_exceeds_its_own_tolerance(self):
+        totals = self.totals.copy()
+        totals["CurrentAssets"] -= 250_000_000
+        totals["CurrentLiabilities"] -= 200_000_000
+
+        quality = evaluate_bs_quality(totals, {})
+
+        self.assertEqual(quality["status"], "partial")
+        self.assertIn("負債合計 vs 流動負債+固定負債", quality["reasons"][0])
 
     def test_quarantine_removes_only_bs_value_fields(self):
         data = {
