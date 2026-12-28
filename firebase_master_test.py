@@ -1701,6 +1701,33 @@ class EdinetSearcher:
     def find_best_bs_doc(self, code):
         return self._bs_pick(code)[:3]
 
+    def _recover_periodic_rows(self, code, candidates):
+        """Only bridge missing security codes with an unambiguous issuer link."""
+        empty = candidates.iloc[:0]
+        target = normalize_security_code(code)
+        if "edinetCode" not in candidates or not re.fullmatch(r"[0-9A-Z]{4}", target):
+            return empty
+        issuers = set(candidates["edinetCode"].dropna().astype(str).str.strip())
+        if len(issuers) != 1:
+            return empty
+        issuer = issuers.pop()
+        if not re.fullmatch(r"E[0-9]{5}", issuer):
+            return empty
+        if self.security_codes_by_edinet.get(issuer, {target}) != {target}:
+            return empty
+        rows = self._exclude_withdrawn(
+            self.df_docs[self.df_docs["edinetCode"] == issuer]
+        )
+        securities = rows["secCode"].fillna("").astype(str).str.strip()
+        missing = securities.isin(["", "None", "nan"])
+        if not securities[~missing].eq(target + "0").all():
+            return empty
+        # A fund report filed by the same manager is not the issuer's B/S.
+        return rows[missing & rows["docTypeCode"].isin(PERIODIC_BS_DOC_TYPES)
+                    & rows["docDescription"].fillna("").astype(str).str.match(
+                        r"^(?:訂正)?(?:有価証券|半期|四半期)報告書[－ー-]第"
+                    )].copy()
+
     def _bs_pick(self, code):
         if self.df_docs.empty: return None, "リストが空です", "", None
         candidates = self._exclude_withdrawn(self._candidates_for_code(code))
@@ -1712,6 +1739,8 @@ class EdinetSearcher:
                 PERIODIC_BS_DOC_TYPES | REGISTRATION_BS_DOC_TYPES
             )
         ].copy()
+        if supported.empty:
+            supported = self._recover_periodic_rows(code, candidates)
         if supported.empty:
             return None, "決算書類なし", candidates.iloc[0]['filerName'], None
         xbrl_candidates = supported[supported['xbrlFlag'] == '1'].copy()
@@ -2909,6 +2938,18 @@ def classify_unmapped_bs_tag(tag, raw_tags=None):
     )
     is_unsplit_provision = tag.startswith(("ProvisionFor", "AccrualFor"))
 
+    # Explicit non-current concepts only. Keep them in the reconciliation
+    # path so a note or duplicate cannot be added unconditionally.
+    if re.fullmatch(r"(?:LeaseAndGuarantee|Lease|Guarantee|Security)Deposits(?:IOA|NCA(?:IFRS)?)", tag):
+        add("NonCurrentAssets", "投資_差入保証金", "noncurrent_security_deposit")
+        return options
+    if re.fullmatch(r"LongTermLoansReceivable(?:FromSubsidiariesAndAffiliates)?(?:IOA|NCA(?:IFRS)?)", tag):
+        add("NonCurrentAssets", "投資_長期貸付金", "long_term_loan")
+        return options
+    if re.fullmatch(r"(?:LeaseAndGuarantee|Guarantee|Security)DepositsReceivedNCL(?:IFRS)?", tag):
+        add("NonCurrentLiabilities", "固負_長期預り保証金", "noncurrent_deposit_received")
+        return options
+
     if tag.endswith("AssetsBNK"):
         if re.search(r"Receivable|Loan|Collateral|Deposit|Cash|Asset", tag):
             add("CurrentAssets", "流動_銀行その他資産", "bank_asset_extension")
@@ -3410,6 +3451,22 @@ def select_bs_totals(raw_tags, taxonomy_relationships, selected_context=None):
             "value": candidates[selected_tag],
             "candidates": candidates,
         }
+    # Some issuer extensions append the accounting standard to face totals.
+    # Require an explicit pair from the same context and exact reconciliation.
+    if totals.get("Assets") and not totals.get("Liabilities") and not totals.get("NetAssets"):
+        pairs = [
+            (liability, equity)
+            for liability in ("LiabilitiesUSGAAP", "TotalLiabilitiesUSGAAP")
+            for equity in ("TotalEquityUSGAAP", "TotalNetAssetsUSGAAP")
+            if liability in raw_tags and equity in raw_tags
+            and raw_tags[liability] > 0 and raw_tags[equity] != 0
+            and raw_tags[liability] + raw_tags[equity] == totals["Assets"]
+        ]
+        if len(pairs) == 1:
+            for key, tag in zip(("Liabilities", "NetAssets"), pairs[0]):
+                totals[key] = raw_tags[tag]
+                sources[key] = {"tag": tag, "value": raw_tags[tag],
+                                "candidates": {tag: raw_tags[tag]}}
     return totals, sources
 
 
@@ -6052,14 +6109,44 @@ def get_valid_ticker_and_price(code):
             ticker = yf.Ticker(symbol)
             try:
                 info = ticker.info
+                if info and info.get("currency") not in (None, "JPY"):
+                    continue
+                if suffix != ".T" and (info or {}).get("currency") != "JPY":
+                    continue
                 if info and info.get('currentPrice'):
                     return ticker, info['currentPrice']
             except: pass
             hist = ticker.history(period="1d")
             if not hist.empty:
+                if suffix != ".T" and ticker.history_metadata.get("currency") != "JPY":
+                    continue
                 return ticker, hist['Close'].iloc[-1]
         except: continue
     return None, 0
+
+def yahoo_japan_quote(soup, symbol):
+    """Check the displayed yen price against market cap (million yen) and shares."""
+    text = " ".join(soup.stripped_strings)
+    if not re.fullmatch(r"[0-9A-Z]{4}\.[TNSF]", symbol):
+        return None
+    header = re.search(
+        rf"[【〖]{re.escape(symbol)}[】〗].{{0,350}}?\s([\d,]+(?:\.\d+)?)\s*前日比", text
+    )
+    cap = re.search(r"時価総額\s*(?:用語\s*)?([\d,]+)\s*百万円", text)
+    shares = re.search(r"発行済株式数\s*(?:用語\s*)?([\d,]+)\s*株", text)
+    if not (header and cap and shares):
+        return None
+    try:
+        price, millions, count = (
+            float(match[1].replace(",", "")) for match in (header, cap, shares)
+        )
+    except ValueError:
+        return None
+    expected = price * count / 1_000_000
+    if not (min(price, millions, count) > 0 and abs(expected - millions) <= 0.5):
+        return None
+    return price, millions / 100
+
 
 def scrape_fallback_data(code):
     import re, requests
@@ -6105,10 +6192,20 @@ def scrape_fallback_data(code):
         soup_yj = None
         for suf in suffixes:
             url_yj = f"https://finance.yahoo.co.jp/quote/{code}{suf}"
-            res_yj = requests.get(url_yj, headers=headers, timeout=5)
+            try:
+                res_yj = requests.get(url_yj, headers=headers, timeout=5)
+            except requests.RequestException:
+                continue
+            if res_yj.status_code != 200:
+                continue
             # Yahoo Japan Financeは銘柄がなくても200を返し、「一致する銘柄は見つかりませんでした」等になる場合がある
             soup_temp = BeautifulSoup(res_yj.text, 'html.parser')
             if soup_temp.find(string=re.compile("時価総額")):
+                quote = yahoo_japan_quote(soup_temp, code + suf)
+                if (quote and data["price"] in (0, quote[0])
+                        and data["mcap_oku"] in (0, quote[1])):
+                    data["quote_symbol"] = code + suf
+                    data["price"], data["mcap_oku"] = quote
                 soup_yj = soup_temp
                 break
         
@@ -6469,12 +6566,18 @@ def get_financial_data(code, include_history=True, *, evidence=None):
             ticker = yf.Ticker(symbol)
     if not info:
         raise RuntimeError(f"Yahoo Financeの銘柄情報が空です: {symbol}")
+    if info.get("currency") not in (None, "JPY"):
+        raise RuntimeError(f"円建て以外の銘柄情報です: {symbol}")
 
     if data["株価"] == 0: data["株価"] = info.get('currentPrice', 0)
-    shares = info.get('sharesOutstanding', 0)
-    market_cap_oku = info.get('marketCap', 0)
+    shares = info.get('sharesOutstanding') or 0
+    market_cap_oku = info.get('marketCap') or 0
     if market_cap_oku == 0 and shares > 0 and data["株価"] > 0:
         market_cap_oku = data["株価"] * shares
+    if not market_cap_oku and data["株価"] > 0 and info.get("currency") == "JPY":
+        fallback = scrape_fallback_data(code)
+        if fallback["price"] == data["株価"] and fallback.get("quote_symbol") == symbol:
+            market_cap_oku = fallback["mcap_oku"] * 100000000
     data["時価総額_億"] = round(market_cap_oku / 100000000, 1)
     
     eps, eps_source, eps_status = select_validated_eps(info)
