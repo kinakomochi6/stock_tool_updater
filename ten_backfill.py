@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,29 @@ def index_days(db, days, fetch, apply):
     return docs
 
 
+def name_key(name):
+    value = "".join(unicodedata.normalize("NFKC", name or "").split())
+    legal = r"(?:株式会社|有限会社|合同会社|\(株\)|\(有\))"
+    return re.sub(f"^{legal}|{legal}$", "", value)
+
+
+def resolve_mapping(db, code, mapping, filers):
+    if mapping.get(code):
+        return mapping
+    company = db.collection("companies").document(code).get().to_dict() or {}
+    key = name_key(company.get("★企業名"))
+    if not key or "名称不明" in key:
+        raise ValueError("missing company name")
+    matches = [(issuer, sec) for name, issuer, sec in filers if name_key(name) == key]
+    if len(matches) != 1:
+        raise ValueError(f"expected one normalized filer name match, got {len(matches)}")
+    issuer, sec = matches[0]
+    if sec or not re.fullmatch(r"E[0-9]{5}", issuer):
+        raise ValueError(f"invalid issuer or conflicting security code: {issuer} {sec}")
+    print(f"{code} 提出者名で採用 ★企業名の正規化完全一致1件 {key} 証券コード空欄 {issuer}")
+    return {code: {issuer}}
+
+
 def select(docs, code, mapping):
     issuers = mapping.get(code, ())
     if len(issuers) != 1:
@@ -66,7 +90,7 @@ def select(docs, code, mapping):
         selected[doc] = r
 
     # A correction can be partial. Never use the original or bridge a corrected period.
-    cutoff = ""
+    corrections = {}
     for doc, r in selected.items():
         if str(r["docTypeCode"]) == "120":
             if str(r["xbrlFlag"]) != "1":
@@ -77,16 +101,29 @@ def select(docs, code, mapping):
         if (str(r["docTypeCode"]) != "130" or not end
                 or (parent and parent["periodEnd"] != end)):
             raise ValueError(f"correction requires review: {doc}")
-        cutoff = max(cutoff, datetime.strptime(end, "%Y-%m-%d").date().isoformat())
-    if cutoff:
+        end = datetime.strptime(end, "%Y-%m-%d").date().isoformat()
+        corrections.setdefault(end, []).append(r)
+
+    annuals = [r for r in selected.values() if str(r["docTypeCode"]) == "120"]
+    if corrections and max(corrections) >= max((r["periodEnd"] for r in annuals), default=""):
+        end = max(corrections)
+        amendments = corrections.pop(end)
+        originals = [r for r in annuals if r["periodEnd"] == end]
+        amendment = amendments[0]
+        if (len(amendments) != 1 or len(originals) != 1
+                or amendment.get("parentDocID") != originals[0]["docID"]
+                or str(amendment.get("xbrlFlag")) != "1"
+                or amendment.get("periodStart") not in (None, "", originals[0]["periodStart"])):
+            raise ValueError(f"latest correction requires review: {end}")
+        annuals.remove(originals[0])
+        annuals.append(dict(amendment, periodStart=originals[0]["periodStart"], periodEnd=end))
+    if corrections:
+        cutoff = max(corrections)
         print(f"{code} 訂正対象 {cutoff} 以前を除外")
-        selected = {k: r for k, r in selected.items()
-                    if str(r["docTypeCode"]) == "120" and r["periodEnd"] > cutoff}
-        if not selected:
-            raise ValueError(f"latest correction requires review: {cutoff}")
-    if not selected:
+        annuals = [r for r in annuals if r["periodEnd"] > cutoff]
+    if not annuals:
         raise ValueError("no annual reports")
-    return issuer, sorted(selected.values(), key=lambda r: r["periodEnd"], reverse=True)
+    return issuer, sorted(annuals, key=lambda r: r["periodEnd"], reverse=True)
 
 
 def signature(code, reports):
@@ -94,7 +131,7 @@ def signature(code, reports):
 
 
 def outputs(rows, market):
-    if not market["close"]:
+    if not market["close"] and market.get("status") != "empty":
         raise ValueError("empty market series")
     out = earnings(rows) | operations(rows) | market_metrics(rows, market)
     out["年次系列_json"] = display_json(rows, market)
@@ -133,7 +170,7 @@ def process(db, code, issuer, reports, download, prices, apply=False):
         return "処理済み"
     rows = annual_series(reports, download)
     market = prices(code)
-    if not market["close"] or not any(r["facts"] for r in rows):
+    if not any(r["facts"] for r in rows):
         raise ValueError("no observations")
     if apply:
         publish(db, ref, previous, code, reports, rows, market)
@@ -150,7 +187,8 @@ def main():
         raise ValueError("codes")
     today = datetime.now(ZoneInfo("Asia/Tokyo")).date()
     db = app.initialize_firebase()
-    mapping = app.load_edinet_code_map()
+    filers = []
+    mapping = app.load_edinet_code_map(filer_rows=filers)
     if not mapping or not app.EDINET_API_KEY:
         raise RuntimeError("mapping or API key unavailable")
     docs = index_days(db, dates(today-timedelta(days=3650), today-timedelta(days=1)),
@@ -159,9 +197,9 @@ def main():
     for i, code in enumerate(codes, 1):
         start = time.monotonic()
         try:
-            issuer, reports = select(docs, code, mapping)
+            issuer, reports = select(docs, code, resolve_mapping(db, code, mapping, filers))
             status = process(db, code, issuer, reports, app.download_edinet_zip,
-                             lambda c: market_snapshot(app.yf.Ticker(c+".T"), today.isoformat()), apply)
+                             lambda c: market_snapshot(app.yf.Ticker(c+".T"), today.isoformat(), allow_empty=True), apply)
         except Exception as exc:
             failures.append(code)
             status = f"保留 {type(exc).__name__}: {' '.join(str(exc).splitlines())}"
