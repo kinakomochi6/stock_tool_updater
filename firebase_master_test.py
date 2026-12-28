@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlparse
 from bs_test_sets import BS_TEST_SETS, get_test_set_codes
 import registry as registry_mod
 import delta_plan
+from sectors import SUPPLEMENT, valid_sector
 from real_estate_extractor import (
     REAL_ESTATE_MARKERS,
     classify_real_estate_outcome,
@@ -7308,6 +7309,44 @@ def select_securities_value_with_end(end_iso, doc_id, code, tables,
     )
     return apply_guard_selection(candidates, doc, fallback_yen)
 
+def resolve_company_profile(code, company_name, market, sector, db, *, fill_name=True):
+    if not valid_sector(sector):
+        sector = "その他"
+        if db is not None:
+            try:
+                doc = db.collection(SUPPLEMENT).document(code).get()
+                candidate = (doc.to_dict() or {}).get("sector")
+                if valid_sector(candidate):
+                    sector = candidate
+            except Exception as exc:
+                print(f" -> [警告] {code} 業種補完の読込失敗: {type(exc).__name__}")
+
+    needs_name = fill_name and ("不明" in company_name or "東証以外" in company_name)
+    if needs_name or sector == "その他":
+        try:
+            res = requests.get(f"https://minkabu.jp/stock/{code}",
+                               headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
+            if res.status_code == 200:
+                soup = BeautifulSoup(res.text, 'html.parser')
+                if needs_name:
+                    title = soup.find('title')
+                    if title:
+                        company_name = title.text.split(' (')[0].strip() or company_name
+                    label = soup.find('div', class_='stock_label')
+                    if label:
+                        market = label.text.replace(chr(160), ' ').replace(str(code), '').strip()
+                if sector == "その他":
+                    for el in soup.find_all(string=re.compile('業種')):
+                        if el.strip() == "業種":
+                            sibling = el.parent.find_next_sibling()
+                            if sibling and valid_sector(sibling.text.strip()):
+                                sector = sibling.text.strip()
+                                break
+        except Exception as exc:
+            print(f" -> [警告] みんかぶからの情報補完に失敗しました: {exc}")
+    return company_name, market, sector
+
+
 def get_all_listed_codes():
     url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
     print("JPXから上場銘柄リストを取得中...")
@@ -7447,10 +7486,12 @@ def main():
 
     # 書類IDキャッシュの判定には既存ドキュメントの読み取りが要る。
     # ドライランでも認証情報があれば読み取り専用で接続する（書き込みはしない）。
+    readable_db = None if args.dry_run else db
     readable_ref = collection_ref
     if readable_ref is None:
         try:
-            readable_ref = initialize_firebase().collection('companies')
+            readable_db = initialize_firebase()
+            readable_ref = readable_db.collection('companies')
         except Exception:
             readable_ref = None
 
@@ -7613,6 +7654,11 @@ def main():
         )
         market = comp_info.get("market", "")
         sector = comp_info.get("sector", "")
+        if not args.bs_only:
+            company_name, market, sector = resolve_company_profile(
+                code, company_name, market, sector, readable_db,
+                fill_name=not args.financial_only,
+            )
 
         if args.financial_only:
             try:
@@ -7647,35 +7693,6 @@ def main():
             time.sleep(1)
             continue
         
-        # ★ 東証以外の企業など情報の無い銘柄は、みんかぶから企業名等を補完
-        if not args.bs_only and ("不明" in company_name or "東証以外" in company_name):
-            try:
-                url_mk = f"https://minkabu.jp/stock/{code}"
-                res_mk = requests.get(url_mk, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
-                if res_mk.status_code == 200:
-                    soup_mk = BeautifulSoup(res_mk.text, 'html.parser')
-                    
-                    # 企業名
-                    t_title = soup_mk.find('title')
-                    if t_title:
-                        scraped_name = t_title.text.split(' (')[0].strip()
-                        if scraped_name: company_name = scraped_name
-                    
-                    # 市場
-                    m_label = soup_mk.find('div', class_='stock_label')
-                    if m_label:
-                        market = m_label.text.replace(chr(160), ' ').replace(str(code), '').strip()
-                        
-                    # 業種
-                    for el in soup_mk.find_all(string=re.compile('業種')):
-                        if el.strip() == "業種":
-                            nx = el.parent.find_next_sibling()
-                            if nx:
-                                sector = nx.text.strip()
-                                break
-            except Exception as e:
-                print(f" -> [警告] みんかぶからの情報補完に失敗しました: {e}")
-
         try:
             bs_validation_conclusive = True
             bs_summary_map = None

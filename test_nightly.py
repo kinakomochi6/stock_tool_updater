@@ -114,7 +114,7 @@ def test_worker_uses_only_assigned_snapshot_companies(tmp_path, monkeypatch):
     monkeypatch.setattr(nightly.time, "sleep", lambda _: None)
     nightly.index(fake_day, dt.date(2026, 12, 27), tmp_path / "snapshot")
     searcher = app.build_searcher_from_snapshot("snapshot", {})
-    companies = {c: dict(code=c, name="fixture", market="test", sector="test")
+    companies = {c: dict(code=c, name="fixture", market="test", sector="機械")
                  for c in ("1111", "2222", "3333")}
     selections = {c: dict(bs=None, note=None) for c in companies}
     nightly.save_plan("plan", companies, {}, searcher, selections, {},
