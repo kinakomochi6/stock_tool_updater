@@ -1339,7 +1339,7 @@ def normalize_security_code(code):
     return value[:4] if len(value) >= 4 else value
 
 
-def load_edinet_code_map():
+def load_edinet_code_map(*, filer_rows=None):
     """Load the official security-code to EDINET-code correspondence table."""
     try:
         response = requests.get(EDINET_CODE_LIST_URL, timeout=30)
@@ -1364,6 +1364,8 @@ def load_edinet_code_map():
     result = {}
     for _, row in frame.iterrows():
         edinet_code = str(row.iloc[0]).strip()
+        if filer_rows is not None:
+            filer_rows.append((row.iloc[6], edinet_code, row.iloc[11].strip()))
         security_code = normalize_security_code(row.iloc[11])
         if len(security_code) == 4 and edinet_code:
             result.setdefault(security_code, set()).add(edinet_code)

@@ -7,7 +7,7 @@ from math import isfinite
 import json
 import re
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 
 def digest(data):
@@ -87,6 +87,27 @@ def annual_matches(index, ctx, candidates, issuer):
                 yield source, f
 
 
+def validate_correction(report, root, basis, scope, contexts):
+    """Require issuer, annual narrative and a balance sheet outside the summary."""
+    issuers = [(f.text or "").strip() for f in root if "/jpdei/" in f.tag
+               and f.tag.endswith("}EDINETCodeDEI")]
+    narrative = {f.tag.split("}")[-1] for f in root
+                 if "/jpcrp/" in f.tag and f.text and f.text.strip()}
+    ctx = "CurrentYearInstant"
+    if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
+        ctx += "_NonConsolidatedMember"
+    asset = "/jpigp/", "AssetsIFRS"
+    if basis == "Japan GAAP":
+        asset = "/jppfs/", "Assets"
+    totals = [f for f in root if asset[0] in f.tag and f.tag.endswith("}"+asset[1])
+              and f.get("contextRef") == ctx and f.get("unitRef") == "JPY"]
+    if (issuers != [report["edinetCode"]]
+            or not {"DescriptionOfBusinessTextBlock", "BusinessRisksTextBlock"} <= narrative
+            or contexts.get(ctx) != (None, report["periodEnd"])
+            or len(totals) != 1 or not Decimal(totals[0].text or "NaN").is_finite()):
+        raise ValueError(f"partial correction requires review: {report['docID']}")
+
+
 def collect(reports, download, selectors, offsets=(0, 5)):
     rows, chain = periods(reports)
     for offset in offsets:
@@ -96,6 +117,8 @@ def collect(reports, download, selectors, offsets=(0, 5)):
         payload = download(doc)
         checksum = sha256(payload).hexdigest()
         basis, scope, contexts, root = read_report(payload)
+        if str(chain[offset].get("docTypeCode")) == "130":
+            validate_correction(chain[offset], root, basis, scope, contexts)
         if offset == 0:
             for row in rows:
                 row.update(basis=basis, scope=scope)
@@ -187,7 +210,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 8
+EXTRACTOR = 9
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -300,8 +323,47 @@ def statements(basis, scope):
 
 
 def annual_series(reports, download):
+    rows, chain = periods(reports)
+    if not any(r.get("skipCorrection") or str(r.get("docTypeCode")) == "130" for r in chain[1:]):
+        return _annual_block(chain, download)
+
+    # Isolate each current year from comparative facts on either side of a correction.
+    rows[0], = _annual_block(chain[:1], download)
+    basis, scope = rows[0]["basis"], rows[0]["scope"]
+    for i, report in enumerate(chain[1:], 1):
+        row = rows[i]
+        row.update(basis=basis, scope=scope)
+        doc = report["docID"]
+        if report.get("skipCorrection"):
+            row["issues"]["correction"] = f"unusable correction for {doc}"
+            continue
+        payload = download(doc)
+        try:
+            current, = _annual_block([report], lambda _: payload)
+        except (ValueError, KeyError, ArithmeticError, ET.ParseError, BadZipFile) as exc:
+            if str(report.get("docTypeCode")) != "130":
+                raise
+            row["issues"]["correction"] = f"incomplete correction: {doc}"
+            print("[訂正期欠測]", doc, row["end"], exc)
+            continue
+        if (current["basis"], current["scope"]) != (basis, scope):
+            key = "correction" if str(report.get("docTypeCode")) == "130" else doc
+            row["issues"][key] = "basis/scope change"
+            continue
+        rows[i] = current
+    return rows
+
+
+def _annual_block(reports, download):
     # Cover two five-period blocks, sharing the overlap at T-5.
     rows = collect(reports, download, statements, (0, 2, 4, 5, 7, 9))
+    if str(reports[0].get("docTypeCode")) == "130":
+        required = {"sales", "income", "ordinary", "eps", "assets", "equity", "operating",
+                    "operating_cf", "investing_cf", "financing_cf", "buy", "dividend"}
+        missing = required - rows[0]["facts"].keys()
+        if missing or rows[0]["issues"]:
+            raise ValueError(f"incomplete correction requires review: {sorted(missing)} {rows[0]['issues']}")
+        print("[全文訂正採用]", reports[0]["docID"], rows[0]["end"])
     for row in rows:
         for key in statements(row["basis"], row["scope"]):
             if key not in row["facts"]:
@@ -327,9 +389,12 @@ def operations(rows):
     return out
 
 
-def market_snapshot(ticker, as_of):
+def market_snapshot(ticker, as_of, *, allow_empty=False):
     history = ticker.history(period="10y", auto_adjust=False)
     if history.empty:
+        if allow_empty:
+            return dict(as_of=as_of, status="empty", source="yfinance history(10y)",
+                        close={}, unadjusted={}, splits=None, shares=None)
         raise ValueError("empty market history")
 
     def prices(column):
@@ -460,7 +525,7 @@ def consolidated_payout(row, market):
 
 
 def display_values(row, market):
-    if not row["normal"]:
+    if not row["normal"] or "correction" in row["issues"]:
         return {}
     facts = effective_values(row)
     values = {}
