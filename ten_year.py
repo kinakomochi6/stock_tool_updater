@@ -7,7 +7,7 @@ from math import isfinite
 import json
 import re
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 
 def digest(data):
@@ -210,7 +210,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 8
+EXTRACTOR = 9
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -323,6 +323,38 @@ def statements(basis, scope):
 
 
 def annual_series(reports, download):
+    rows, chain = periods(reports)
+    if not any(r.get("skipCorrection") or str(r.get("docTypeCode")) == "130" for r in chain[1:]):
+        return _annual_block(chain, download)
+
+    # Isolate each current year from comparative facts on either side of a correction.
+    rows[0], = _annual_block(chain[:1], download)
+    basis, scope = rows[0]["basis"], rows[0]["scope"]
+    for i, report in enumerate(chain[1:], 1):
+        row = rows[i]
+        row.update(basis=basis, scope=scope)
+        doc = report["docID"]
+        if report.get("skipCorrection"):
+            row["issues"]["correction"] = f"unusable correction for {doc}"
+            continue
+        payload = download(doc)
+        try:
+            current, = _annual_block([report], lambda _: payload)
+        except (ValueError, KeyError, ArithmeticError, ET.ParseError, BadZipFile) as exc:
+            if str(report.get("docTypeCode")) != "130":
+                raise
+            row["issues"]["correction"] = f"incomplete correction: {doc}"
+            print("[訂正期欠測]", doc, row["end"], exc)
+            continue
+        if (current["basis"], current["scope"]) != (basis, scope):
+            key = "correction" if str(report.get("docTypeCode")) == "130" else doc
+            row["issues"][key] = "basis/scope change"
+            continue
+        rows[i] = current
+    return rows
+
+
+def _annual_block(reports, download):
     # Cover two five-period blocks, sharing the overlap at T-5.
     rows = collect(reports, download, statements, (0, 2, 4, 5, 7, 9))
     if str(reports[0].get("docTypeCode")) == "130":
@@ -493,7 +525,7 @@ def consolidated_payout(row, market):
 
 
 def display_values(row, market):
-    if not row["normal"]:
+    if not row["normal"] or "correction" in row["issues"]:
         return {}
     facts = effective_values(row)
     values = {}

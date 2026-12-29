@@ -31,7 +31,7 @@ def test_fallback(capsys):
     assert b.resolve_mapping(db, "1234", mapping, rows) is mapping
 
 
-def filing(omit=None):
+def filing(omit=None, year="2025"):
     xml = ['<xbrl xmlns:d="x/jpdei/x" xmlns:p="x/jpcrp/x">',
            '<d:AccountingStandardsDEI>Japan GAAP</d:AccountingStandardsDEI>',
            '<d:WhetherConsolidatedFinancialStatementsArePreparedDEI>false</d:WhetherConsolidatedFinancialStatementsArePreparedDEI>',
@@ -51,7 +51,7 @@ def filing(omit=None):
             xml.append(f'<f:{tag} xmlns:f="x/{ns}/x" contextRef="{ctx}" unitRef="{unit}">{value}</f:{tag}>')
     data = BytesIO()
     with ZipFile(data, "w") as archive:
-        archive.writestr("XBRL/PublicDoc/a.xbrl", "".join(xml)+"</xbrl>")
+        archive.writestr("XBRL/PublicDoc/a.xbrl", "".join(xml).replace("2025-", year+"-")+"</xbrl>")
     return data.getvalue()
 
 
@@ -104,3 +104,44 @@ def test_saved_series(empty):
     expected = {"株価": 100, "PER": 20, "PBR": 2, "配当利回り_pct": 2,
                 "時価総額_億": 100, "自社株買い利回り_pct": 1, "還元利回り_pct": 2}
     assert {k: values[k] for k in expected if k in values} == ({} if empty else expected)
+
+
+@pytest.mark.parametrize("flag,omit", [("1", None), ("0", None), ("1", "income")])
+def test_historical_correction(flag, omit):
+    docs = [original | r | {"edinetCode": "E12345"} for r in reports()]
+    correction = dict(docs[1], docID="replacement", parentDocID="2024",
+                      docTypeCode="130", xbrlFlag=flag)
+    selected = choose(*docs[1:], correction)
+    fetch = MagicMock(side_effect=lambda doc: filing(omit, "2024") if doc == "replacement" else filing(year=doc))
+    rows = t.annual_series(selected, fetch)
+    assert [r["end"] for r in rows] == [r["periodEnd"] for r in docs]
+    expected = [r["docID"] for r in docs]
+    expected[1:2] = ["replacement"] if flag == "1" else []
+    assert [c.args[0] for c in fetch.call_args_list] == expected
+    for i, row in enumerate(rows):
+        if i == 1 and (omit or flag == "0"):
+            assert not row["facts"] and row["issues"]
+            assert t.display_values(row, {"close": {row["end"]: 100}}) == {}
+        else:
+            source = "replacement" if i == 1 else docs[i]["docID"]
+            assert {f["docID"] for f in row["facts"].values()} == {source}
+
+
+def test_uncorrected_history_matches_previous_blocks():
+    docs = [original | r | {"edinetCode": "E12345"} for r in reports()]
+    selected = choose(*reversed(docs[1:]))
+    assert selected == docs
+    fetch = MagicMock(side_effect=lambda doc: filing(year=doc))
+    expected = t.collect(docs, fetch, t.statements, (0, 2, 4, 5, 7, 9))
+    for row in expected:
+        for key in t.statements(row["basis"], row["scope"]):
+            if key not in row["facts"]:
+                row["issues"].setdefault(key, "missing")
+    fetch.reset_mock()
+    assert t.annual_series(selected, fetch) == expected
+    assert [c.args[0] for c in fetch.call_args_list] == ["2025", "2023", "2021", "2020", "2018", "2016"]
+
+
+def test_correction_without_original_held():
+    with pytest.raises(ValueError, match="latest correction requires review"):
+        b.select([amend], "1234", {"1234": {"E12345"}})

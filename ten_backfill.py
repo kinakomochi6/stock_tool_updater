@@ -105,22 +105,24 @@ def select(docs, code, mapping):
         corrections.setdefault(end, []).append(r)
 
     annuals = [r for r in selected.values() if str(r["docTypeCode"]) == "120"]
-    if corrections and max(corrections) >= max((r["periodEnd"] for r in annuals), default=""):
-        end = max(corrections)
-        amendments = corrections.pop(end)
+    latest = max((r["periodEnd"] for r in annuals), default="")
+    for end, amendments in corrections.items():
         originals = [r for r in annuals if r["periodEnd"] == end]
         amendment = amendments[0]
         if (len(amendments) != 1 or len(originals) != 1
                 or amendment.get("parentDocID") != originals[0]["docID"]
                 or str(amendment.get("xbrlFlag")) != "1"
                 or amendment.get("periodStart") not in (None, "", originals[0]["periodStart"])):
-            raise ValueError(f"latest correction requires review: {end}")
+            if end >= latest:
+                raise ValueError(f"latest correction requires review: {end}")
+            print(f"{code} 訂正対象 {end} のみ欠測")
+            # Keep the dates for periods() without fetching the original.
+            for original in originals:
+                annuals.remove(original)
+                annuals.append(dict(original, skipCorrection=True))
+            continue
         annuals.remove(originals[0])
         annuals.append(dict(amendment, periodStart=originals[0]["periodStart"], periodEnd=end))
-    if corrections:
-        cutoff = max(corrections)
-        print(f"{code} 訂正対象 {cutoff} 以前を除外")
-        annuals = [r for r in annuals if r["periodEnd"] > cutoff]
     if not annuals:
         raise ValueError("no annual reports")
     return issuer, sorted(annuals, key=lambda r: r["periodEnd"], reverse=True)

@@ -158,7 +158,7 @@ def test_failure_status(monkeypatch, capsys):
     assert "1234 保留 ValueError: no annual reports" in capsys.readouterr().out
 
 
-def test_correction_limits_contiguous_history():
+def test_correction_preserves_contiguous_history():
     import ten_backfill as b
     docs = [dict(r, edinetCode="E12345", secCode="12340", withdrawalStatus="0",
                  disclosureStatus="0", docTypeCode="120", xbrlFlag="1") for r in reports()]
@@ -166,7 +166,9 @@ def test_correction_limits_contiguous_history():
                       periodEnd=None, xbrlFlag="0")
     def choose(item):
         return b.select(b.annual_docs([item, *docs]), "1234", {"1234": {"E12345"}})[1]
-    assert [r["docID"] for r in choose(correction)] == ["2025", "2024", "2023"]
+    selected = choose(correction)
+    assert [r["docID"] for r in selected] == [r["docID"] for r in docs]
+    assert [r["docID"] for r in selected if r.get("skipCorrection")] == ["2022"]
     for parent in ("2025", "unknown"):
         with pytest.raises(ValueError, match="review"):
             choose(dict(correction, parentDocID=parent))
