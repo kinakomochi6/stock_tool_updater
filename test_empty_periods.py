@@ -3,6 +3,8 @@ from io import BytesIO
 from unittest.mock import MagicMock
 from zipfile import ZipFile
 
+import pytest
+
 import ten_backfill as b
 import ten_year as t
 from test_ten_holds import amend, choose, filing, original
@@ -95,3 +97,70 @@ def test_unchanged_versions_and_market_are_not_rewritten():
     batch.reset_mock()
     b.publish(db, ref, snap, "1234", choose(), rows, market)
     batch.set.assert_not_called()
+
+
+def modified_filing(omit, *replacements):
+    path = "XBRL/PublicDoc/a.xbrl"
+    with ZipFile(BytesIO(filing(omit))) as archive:
+        xml = archive.read(path).decode()
+    for before, after in replacements:
+        assert before in xml
+        xml = xml.replace(before, after)
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr(path, xml)
+    return data.getvalue()
+
+
+def test_full_correction_buy_absence_is_only_an_effective_zero():
+    for chain in (choose(), choose(amend)):
+        row, = t.annual_series(chain, lambda _: filing("buy"))
+        assert "buy" not in row["facts"]
+        assert row["buy_absent_in"] == chain[0]["docID"]
+        assert t.effective_values(row)["buy"] == 0
+
+
+def test_invalid_purchase_is_not_absence():
+    invalid = modified_filing("buy", ("</xbrl>", """
+      <f:PurchaseOfTreasuryStockFinCF xmlns:f="x/jppfs/x"
+        contextRef="CurrentYearDuration" unitRef="USD">1</f:PurchaseOfTreasuryStockFinCF></xbrl>"""))
+    with pytest.raises(ValueError, match="unusable purchase"):
+        t.annual_series(choose(amend), lambda _: invalid)
+
+
+def test_partial_empty_dei_inherits_but_explicit_conflict_is_held():
+    def extract(flag):
+        patch = modified_filing(
+            "balance", ("<p:DescriptionOfBusinessTextBlock>本文</p:DescriptionOfBusinessTextBlock>", ""),
+            ("Japan GAAP", ""), ("false", flag))
+        return t.annual_series(choose(amend), {"2025": filing(), "amended": patch}.__getitem__)[0]
+
+    row = extract("")
+    assert (row["basis"], row["scope"]) == ("Japan GAAP", "solo")
+    assert row["facts"]["bps"]["docID"] == "amended"
+    with pytest.raises(ValueError, match="group original=Japan GAAP/solo"):
+        extract("true")
+
+
+def test_full_candidate_failure_is_distinct_from_partial_scope_failure():
+    with pytest.raises(ValueError, match="full correction requires review: amended .*assets"):
+        t.annual_series(choose(amend), lambda _: filing("balance"))
+
+
+def test_partial_wrong_unit_does_not_silently_keep_original():
+    patch = modified_filing(
+        "balance", ("<p:BusinessRisksTextBlock>本文</p:BusinessRisksTextBlock>", ""),
+        ('unitRef="JPYPerShares"', 'unitRef="USDPerShares"'))
+    with pytest.raises(ValueError, match="wrong unit in CurrentYearDuration"):
+        t.annual_series(choose(amend), {"2025": filing(), "amended": patch}.__getitem__)
+
+
+@pytest.mark.parametrize("name, context", [
+    ("PurchaseOfTreasuryStockFinCF", "CurrentYearDuration_Member"),
+    ("PaymentsForAcquisitionOfTreasurySharesFinCF", "CurrentYearDuration"),
+])
+def test_other_current_purchase_candidate_blocks_zero(name, context):
+    xml = f'<e:{name} xmlns:e="x/extension/x" contextRef="{context}" unitRef="JPY">1</e:{name}>'
+    patch = modified_filing("buy", ("</xbrl>", xml + "</xbrl>"))
+    with pytest.raises(ValueError, match="ambiguous purchase facts"):
+        t.annual_series(choose(amend), lambda _: patch)

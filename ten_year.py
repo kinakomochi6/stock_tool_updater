@@ -42,9 +42,11 @@ def read_report(payload, fallback=None):
         root = ET.fromstring(archive.read(name))
     dei = {f.tag.split("}")[-1]: (f.text or "").strip() for f in root if "/jpdei/" in f.tag}
     if fallback:
-        dei.setdefault("AccountingStandardsDEI", fallback["basis"])
-        dei.setdefault("WhetherConsolidatedFinancialStatementsArePreparedDEI",
-                       "true" if fallback["scope"] == "group" else "false")
+        if not dei.get("AccountingStandardsDEI"):
+            dei["AccountingStandardsDEI"] = fallback["basis"]
+        flag = "WhetherConsolidatedFinancialStatementsArePreparedDEI"
+        if not dei.get(flag):
+            dei[flag] = "true" if fallback["scope"] == "group" else "false"
     basis = dei["AccountingStandardsDEI"]
     scope = {"true": "group", "1": "group", "false": "solo", "0": "solo"}[
         dei["WhetherConsolidatedFinancialStatementsArePreparedDEI"]]
@@ -105,11 +107,17 @@ def validate_correction(report, root, basis, scope, contexts):
         asset = "/jppfs/", "Assets"
     totals = [f for f in root if asset[0] in f.tag and f.tag.endswith("}"+asset[1])
               and f.get("contextRef") == ctx and f.get("unitRef") == "JPY"]
-    if (issuers != [report["edinetCode"]]
-            or not {"DescriptionOfBusinessTextBlock", "BusinessRisksTextBlock"} <= narrative
-            or contexts.get(ctx) != (None, report["periodEnd"])
-            or len(totals) != 1 or not Decimal(totals[0].text or "NaN").is_finite()):
-        raise ValueError(f"partial correction requires review: {report['docID']}")
+    checks = {
+        "issuer": issuers == [report["edinetCode"]],
+        "business": "DescriptionOfBusinessTextBlock" in narrative,
+        "risks": "BusinessRisksTextBlock" in narrative,
+        "balance period": contexts.get(ctx) == (None, report["periodEnd"]),
+        "assets": len(totals) == 1 and Decimal(totals[0].text or "NaN").is_finite(),
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise ValueError(f"full correction requires review: {report['docID']} {failed} "
+                         f"{basis}/{scope} {ctx}={contexts.get(ctx)} assets(JPY)={len(totals)}")
 
 
 def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None):
@@ -163,6 +171,9 @@ def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None
                            if "/"+taxonomy+"/" in f.tag and
                            (f.get("unitRef") == unit or
                             (key == "employees" and f.get("unitRef") == "pure"))]
+                if amendment_base is not None and not matches and any(
+                        "/"+taxonomy+"/" in f.tag for f in index.get((ctx, tag), ())):
+                    row["issues"][key] = f"wrong unit in {ctx}, expected {unit}"
                 source = None
                 if key in ("sales", "operating"):
                     candidates = annual_candidates(basis, key, taxonomy, tag, i)
@@ -182,6 +193,21 @@ def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None
                            and f.tag.split("}")[-1] in searched for f in root):
                         label = "purchase" if key == "buy" else "dividend"
                         row["issues"][key] = f"unusable {label} fact"
+                    elif (key == "buy" and str(chain[offset].get("docTypeCode")) == "130"
+                          and amendment_base is None):
+                        # A different CF element or dimension may carry the purchase.
+                        candidates = []
+                        for f in root:
+                            ref = f.get("contextRef", "")
+                            name = f.tag.split("}")[-1]
+                            if (ref.startswith(prefix) or contexts.get(ref) == expected) and (
+                                    name in searched or re.search(
+                                        r"(Purchase|Acquisition).*Treasury(Stock|Shares).*CF", name)):
+                                candidates.append((name, ref, f.get("unitRef")))
+                        if candidates:
+                            row["issues"][key] = f"ambiguous purchase facts: {candidates}"
+                        else:
+                            row["buy_absent_in"] = doc
                     else:
                         row[f"{key}_absent_in"] = doc
                 try:
@@ -358,16 +384,19 @@ def _current(report, download):
 
     if base is None:
         base = _annual_block([original], download)[0]
+    if not basis:
+        basis = base["basis"]
     if (basis, scope) != (base["basis"], base["scope"]):
-        raise ValueError(f"partial correction requires review: {doc}")
+        raise ValueError(f"partial correction requires review: {doc} basis/scope "
+                         f"{basis}/{scope} original={base['basis']}/{base['scope']}")
     for ctx, dates in contexts.items():
         if ctx.removesuffix("_NonConsolidatedMember") in ("CurrentYearInstant", "CurrentYearDuration"):
             start = report["periodStart"] if "Duration" in ctx else None
             if dates != (start, report["periodEnd"]):
-                raise ValueError(f"correction period requires review: {doc}")
+                raise ValueError(f"correction period requires review: {doc} {ctx}={dates} expected={(start, report['periodEnd'])}")
     patch, = collect([report], lambda _: payload, statements, amendment_base=base)
     if any(issue != "missing or mismatched period" for issue in patch["issues"].values()):
-        raise ValueError(f"invalid correction requires review: {doc}")
+        raise ValueError(f"invalid correction requires review: {doc} {patch['issues']}")
     for key, fact in patch["facts"].items():
         base["facts"][key] = fact
         base["issues"].pop(key, None)
@@ -425,6 +454,8 @@ def _annual_block(reports, download):
         required = {"sales", "income", "ordinary", "eps", "assets", "equity", "operating",
                     "operating_cf", "investing_cf", "financing_cf", "buy", "dividend"}
         missing = required - rows[0]["facts"].keys()
+        if missing == {"buy"} and "buy" in effective_values(rows[0]):
+            missing.clear()
         if missing or rows[0]["issues"]:
             raise ValueError(f"incomplete correction requires review: {sorted(missing)} {rows[0]['issues']}")
         print("[全文訂正採用]", reports[0]["docID"], rows[0]["end"])

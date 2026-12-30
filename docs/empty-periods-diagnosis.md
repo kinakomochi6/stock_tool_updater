@@ -43,3 +43,38 @@ display_json は株価だけの期を含め空行を除外する。publish は�
 periods[].items に記録し、空行や既存と同じバージョンの書き込みを省く。
 reports は日付の連続性確認に使うので残す。既存の履歴文書は削除しない。
 全期利用不能なら更新を保留。再現テストは test_empty_periods.py と test_ten_holds.py。
+
+## TASK19B　run 52750340729 の9期
+
+EDINET の公開PDF（各リンクの2ページ「訂正事項」）と旧ログを照合した。
+この環境には EDINET_API_KEY と対象 ZIP がなく、訂正 XBRL の全要素・文脈の
+直接照合と実データでの再抽出は未実施。本番への書き込みは行っていない。
+
+### 全文候補の buy 単独欠落
+
+|訂正書類と期末|PDFの訂正対象|財務CFの照合先|
+|---|---|---|
+|3123 [S100XH3Z](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100XH3Z.pdf) 2021-03、[S100XH3N](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100XH3N.pdf) 2022-03|リース注記、後者は収益認識等も含む|[2022年3月期決算短信の前期・当期](https://www.saibo.co.jp/pdf/top/3123_20220516.pdf)|
+|3123 [S100XH32](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100XH32.pdf) 2023-03、[S100XGYL](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100XGYL.pdf) 2024-03|リース・収益認識等の注記|[2024年3月期有報の前期・当期](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100TU5H.pdf)|
+|1431 [S100FUUI](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100FUUI.pdf) 2018-06|表紙、ガバナンス、株式事務|[訂正後の有報のCF計算書](https://financialfilings.com/filings/lib-work-coltd/annual-report/2019/7711672/)|
+|1383 [S100C75F](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100C75F.pdf) 2017-10|招集通知・決議通知の添付|[決算短信 PDF 16ページ](https://www2.jpx.co.jp/disc/13830/140120171211433536.pdf#page=16)|
+
+いずれも財務CFと配当支払行があり、自己株式取得の独立行は確認できなかった。
+3123 の2024年3月期は株主資本等変動計算書に自己株式取得 95,120 千円がある。
+したがって補完値は取得取引がなかった証明にはならない。変動計算書の金額は転用しない。
+旧検証は生の facts だけで必須項目を判定していた。buy だけが欠ける場合に限り
+effective_values で既存の不在補完が成立するかを確認する。補完値は facts に保存しない。
+nil・空欄・単位違い、別文脈や拡張要素の当期取得CF候補、他の必須項目の不足、抽出エラーは引き続き保留する。
+
+### 旧ログで partial correction requires review となった3期
+
+- 1379 [S100EFQS](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100EFQS.pdf)（2017-03）と
+  [S100EFT4](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100EFT4.pdf)（2018-03）は連結セグメント情報の注記。セグメント値を全社値に転用しない。
+- 1383 [S100C6TH](https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100C6TH.pdf)（2016-10）は連結経営指標と1株当たり情報。当期の1株当たり純資産額は 1,115.14 円から 954.54 円へ訂正。元の値を無条件に採用できない。
+
+旧メッセージの発生元は validate_correction の全文検査と _current の基準・区分不一致の2か所。
+PDFには XBRL の DEI、contextRef、unitRef がなく、3件のどちらの分岐かは未確定。
+新ログでは全文候補の失敗項目と資産の文脈・件数、部分訂正と元の基準・区分、
+日付の実値と期待値、項目別の単位エラーを区別する。元報告が一意で部分訂正の
+DEI が欠落または空欄の場合のみ不足分を継承する。空欄は再現用の仮説であり、
+3件の実測値ではない。明示的な不一致や全文候補の検証失敗は保留を維持する。
