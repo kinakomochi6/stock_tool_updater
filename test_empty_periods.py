@@ -164,3 +164,50 @@ def test_other_current_purchase_candidate_blocks_zero(name, context):
     patch = modified_filing("buy", ("</xbrl>", xml + "</xbrl>"))
     with pytest.raises(ValueError, match="ambiguous purchase facts"):
         t.annual_series(choose(amend), lambda _: patch)
+
+
+def asset_filing(member="", extra_ref="segment", omit=None):
+    return modified_filing(
+        omit, ('<context id="CurrentYearInstant">', f'<context id="CurrentYearInstant">{member}'),
+        ("</xbrl>", f"""
+        <context id="segment"><instant>2025-12-31</instant>
+          <scenario><explicitMember dimension="SegmentAxis">East</explicitMember></scenario>
+        </context>
+        <context id="other"><instant>2025-12-31</instant></context>
+        <f:Assets xmlns:f="x/jppfs/x" contextRef="{extra_ref}" unitRef="JPY">42</f:Assets>
+        <f:CurrentAssets xmlns:f="x/jppfs/x" contextRef="CurrentYearInstant" unitRef="JPY">7</f:CurrentAssets>
+        </xbrl>"""))
+
+
+def test_correction_accepts_only_dimensionless_total():
+    row, = t.annual_series(choose(amend), lambda _: asset_filing())
+    assert row["facts"]["assets"]["docID"] == "amended"
+
+
+@pytest.mark.parametrize("ref", ["CurrentYearInstant", "other"])
+def test_correction_ambiguous_dimensionless_assets(ref):
+    with pytest.raises(ValueError, match=r"assets\(JPY\)=2.*100000000.*42"):
+        t.annual_series(choose(amend), lambda _: asset_filing(extra_ref=ref))
+
+
+@pytest.mark.parametrize("kind", ["explicitMember", "typedMember"])
+def test_correction_rejects_dimension_on_canonical_context(kind):
+    member = f'<entity><segment><{kind} dimension="Axis">West</{kind}></segment></entity>'
+    payload = asset_filing(member)
+    with pytest.raises(ValueError, match=r"assets\(JPY\)=0.*West.*East"):
+        t.annual_series(choose(amend), lambda _: payload)
+    row, = t.annual_series(choose(), lambda _: payload)
+    baseline, = t.annual_series(choose(), lambda _: filing())
+    assert t.effective_values(row) == t.effective_values(baseline)
+
+
+def test_segment_and_subtotal_do_not_replace_missing_assets():
+    with pytest.raises(ValueError, match=r"assets\(JPY\)=0"):
+        t.annual_series(choose(amend), lambda _: asset_filing(omit="balance"))
+
+
+def test_correction_selects_plain_context_even_when_canonical_is_dimensioned():
+    member = '<scenario><explicitMember dimension="SegmentAxis">East</explicitMember></scenario>'
+    payload = asset_filing(member, extra_ref="other")
+    row, = t.annual_series(choose(amend), lambda _: payload)
+    assert row["facts"]["assets"]["tag"] == "TotalAssetsSummaryOfBusinessResults"

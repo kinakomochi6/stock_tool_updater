@@ -100,24 +100,43 @@ def validate_correction(report, root, basis, scope, contexts):
     narrative = {f.tag.split("}")[-1] for f in root
                  if "/jpcrp/" in f.tag and f.text and f.text.strip()}
     ctx = "CurrentYearInstant"
-    if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
+    if scope == "solo" and ctx not in contexts and ctx+"_NonConsolidatedMember" in contexts:
         ctx += "_NonConsolidatedMember"
-    asset = "/jpigp/", "AssetsIFRS"
-    if basis == "Japan GAAP":
-        asset = "/jppfs/", "Assets"
-    totals = [f for f in root if asset[0] in f.tag and f.tag.endswith("}"+asset[1])
-              and f.get("contextRef") == ctx and f.get("unitRef") == "JPY"]
+    expected = (None, report["periodEnd"])
+    # Dimensions belong to a context definition, never to individual facts
+    # sharing its ID. Duplicate definitions cannot be resolved by document order.
+    dimensions = {}
+    for context in root.findall("{*}context"):
+        ref = context.attrib["id"]
+        members = [(m.get("dimension"), "".join(m.itertext()).strip()) for m in context.iter()
+                   if m.tag.split("}")[-1] in ("explicitMember", "typedMember")]
+        dimensions.setdefault(ref, []).append(members)
+
+    asset = ("/jppfs/", "Assets") if basis == "Japan GAAP" else ("/jpigp/", "AssetsIFRS")
+    totals = []
+    candidates = []
+    for f in root:
+        ref = f.get("contextRef")
+        if (asset[0] not in f.tag or not f.tag.endswith("}"+asset[1]) or
+                f.get("unitRef") != "JPY" or not ref or
+                (ref != ctx and contexts.get(ref) != expected)):
+            continue
+        definitions = dimensions.get(ref)
+        candidates.append((f.tag, ref, definitions, f.text))
+        if definitions == [[]] and contexts.get(ref) == expected:
+            totals.append(f)
     checks = {
         "issuer": issuers == [report["edinetCode"]],
         "business": "DescriptionOfBusinessTextBlock" in narrative,
         "risks": "BusinessRisksTextBlock" in narrative,
-        "balance period": contexts.get(ctx) == (None, report["periodEnd"]),
+        "balance period": contexts.get(ctx) == expected,
         "assets": len(totals) == 1 and Decimal(totals[0].text or "NaN").is_finite(),
     }
     failed = [name for name, ok in checks.items() if not ok]
     if failed:
         raise ValueError(f"full correction requires review: {report['docID']} {failed} "
-                         f"{basis}/{scope} {ctx}={contexts.get(ctx)} assets(JPY)={len(totals)}")
+                         f"{basis}/{scope} {ctx}={contexts.get(ctx)} assets(JPY)={len(totals)} "
+                         f"candidates(tag,context,dimensions,value)={candidates}")
 
 
 def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None):
@@ -240,7 +259,7 @@ def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None
     return rows
 
 
-EXTRACTOR = 10
+EXTRACTOR = 11
 
 
 def stage_periods(batch, issuer_ref, rows):
