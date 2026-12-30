@@ -1,0 +1,97 @@
+import json
+from io import BytesIO
+from unittest.mock import MagicMock
+from zipfile import ZipFile
+
+import ten_backfill as b
+import ten_year as t
+from test_ten_holds import amend, choose, filing, original
+from test_ten_year import package, reports
+
+
+def test_partial_amendment_keeps_parent_and_overwrites_only_explicit_values():
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("XBRL/PublicDoc/a.xbrl", """
+        <xbrl xmlns:d="x/jpdei/x" xmlns:p="x/jpcrp/x">
+          <d:EDINETCodeDEI>E12345</d:EDINETCodeDEI>
+          <context id="CurrentYearDuration">
+            <startDate>2025-01-01</startDate><endDate>2025-12-31</endDate>
+          </context>
+          <p:BasicEarningsLossPerShareSummaryOfBusinessResults
+            contextRef="CurrentYearDuration" unitRef="JPYPerShares">0</p:BasicEarningsLossPerShareSummaryOfBusinessResults>
+        </xbrl>""")
+    row, = t.annual_series(choose(amend), {"amended": data.getvalue(), "2025": filing()}.__getitem__)
+    assert row["provenance"] == ["2025", "amended"]
+    assert row["facts"]["income"]["docID"] == "2025"
+    assert row["facts"]["eps"]["docID"] == "amended"
+    assert t.display_values(row, {})["EPS"] == 0
+    assert [s["docID"] for s in row["eps_sources"]] == ["amended"]
+
+
+def test_corrected_chain_preserves_older_scope_and_full_source():
+    _, middle, older = [dict(original, **r) for r in reports(3)]
+    middle["edinetCode"] = older["edinetCode"] = original["edinetCode"]
+    correction = dict(middle, docID="replacement", docTypeCode="130", parentDocID="2024")
+    tags = [(*t.summary("Japan GAAP", "group")["income"][:3], [700000000])]
+    files = {"2025": filing(), "replacement": filing(year="2024"), "2023": package("2023", tags)}
+    rows = t.annual_series(choose(middle, correction, older), files.__getitem__)
+    assert {f["docID"] for f in rows[1]["facts"].values()} == {"replacement"}
+    assert [r["scope"] for r in rows] == ["solo", "solo", "group"]
+    assert json.loads(t.display_json(rows, {}))["2023-12-31"]["純利益_億"] == 7
+
+
+def test_unamended_transition_reloads_old_basis():
+    def fetch(doc):
+        basis = "IFRS" if doc == "2023" else "Japan GAAP"
+        return package(doc, [(*t.summary(basis, "group")["income"][:3], [1])], basis)
+    rows = t.annual_series(reports(3), fetch)
+    assert rows[-1]["basis"] == "IFRS"
+    assert rows[-1]["facts"]["income"]["value"] == 1
+
+
+def test_thin_series_uses_contiguous_owners_and_excludes_empty_versions():
+    rows, chain = t.periods(reports(3))
+    for row in rows:
+        row.update(basis="IFRS", scope="group")
+    for row, owners in zip(rows, [300, 100]):
+        row["facts"] = {k: {"value": v} for k, v in dict(owners=owners, assets=500, income=20).items()}
+    db, ref, snap = MagicMock(), MagicMock(), MagicMock()
+    snap.exists = False
+    snap.to_dict.return_value = None
+    market = dict(close={}, status="empty", splits=[], unadjusted={"2023-12-31": 20})
+    b.publish(db, ref, snap, "1234", chain, rows, market)
+    batch = db.batch.return_value
+    series = json.loads(batch.update.call_args.args[1]["年次系列_json"])
+    assert list(series) == ["2024-12-31", "2025-12-31"]
+    assert series["2025-12-31"]["ROE_pct"] == 10
+    assert series["2024-12-31"]["ROE_pct"] == 20
+    assert series["2025-12-31"]["自己資本比率_pct"] == 60
+    assert batch.set.call_count == 5
+    assert [p["items"] for p in batch.create.call_args.args[1]["periods"]] == [5, 5]
+    assert not {"roe", "equity_ratio", "reported_per"} & t.statements("IFRS", "group").keys()
+
+
+def test_incremental_update_keeps_missing_period_out_of_window():
+    from ten_maintenance import extend_rows
+
+    docs = reports(11)
+    previous, _ = t.periods(docs[1:])
+    previous.pop(1)
+    rows = extend_rows(previous, docs, lambda doc: filing(year=doc))
+    assert [r["end"] for r in rows] == [r["periodEnd"] for r in docs[:10] if r["docID"] != "2023"]
+
+
+def test_unchanged_versions_and_market_are_not_rewritten():
+    db, ref, snap = MagicMock(), MagicMock(), MagicMock()
+    snap.exists = False
+    snap.to_dict.return_value = None
+    rows = t.annual_series(choose(), lambda _: filing())
+    market = dict(close={}, status="empty", splits=[])
+    b.publish(db, ref, snap, "1234", choose(), rows, market)
+    batch = db.batch.return_value
+    snap.to_dict.return_value = batch.create.call_args.args[1]
+    snap.exists = True
+    batch.reset_mock()
+    b.publish(db, ref, snap, "1234", choose(), rows, market)
+    batch.set.assert_not_called()

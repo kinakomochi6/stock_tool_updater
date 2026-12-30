@@ -9,7 +9,13 @@ from ten_year import EXTRACTOR, collect, digest, periods, statements
 
 
 def extension(old, events, code, issuer):
-    known = {r["docID"]: r for r in old}
+    known = {}
+    for report in old:
+        item = report.copy()
+        parent = item.pop("original", None)
+        if parent:
+            known[parent["docID"]] = parent
+        known[item["docID"]] = item
     additions = {}
     for item in events:
         doc = item["docID"]
@@ -35,11 +41,13 @@ def extend_rows(previous, reports, download):
     latest, = collect(reports[:1], download, statements)
     if not latest["facts"]:
         raise ValueError("empty annual")
-    if not previous or any(latest[k] != previous[0][k] for k in ("basis", "scope")):
-        raise ValueError("incompatible history")
-    rows = [latest, *previous[:9]]
-    if [r["end"] for r in rows] != [r["end"] for r in periods(reports)[0]]:
+    # Missing years have no saved version. Keep the report window intact so
+    # older observations cannot slide into a gap or exceed ten fiscal periods.
+    window, _ = periods(reports)
+    by_end = {r["end"]: r for r in previous}
+    if len(by_end) != len(previous) or not by_end.keys() <= {r["periodEnd"] for r in reports[1:]}:
         raise ValueError("history gap")
+    rows = [latest, *(by_end[r["end"]] for r in window[1:] if r["end"] in by_end)]
     return rows
 
 
