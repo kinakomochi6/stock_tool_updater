@@ -1,6 +1,6 @@
 """Private annual observations. All dates are ISO dates, newest period first."""
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 from math import isfinite
@@ -100,7 +100,8 @@ def validate_correction(report, root, basis, scope, contexts):
     narrative = {f.tag.split("}")[-1] for f in root
                  if "/jpcrp/" in f.tag and f.text and f.text.strip()}
     ctx = "CurrentYearInstant"
-    if scope == "solo" and ctx not in contexts and ctx+"_NonConsolidatedMember" in contexts:
+    use_solo = scope == "solo" and ctx+"_NonConsolidatedMember" in contexts
+    if use_solo:
         ctx += "_NonConsolidatedMember"
     expected = (None, report["periodEnd"])
     # Dimensions belong to a context definition, never to individual facts
@@ -113,7 +114,7 @@ def validate_correction(report, root, basis, scope, contexts):
         dimensions.setdefault(ref, []).append(members)
 
     asset = ("/jppfs/", "Assets") if basis == "Japan GAAP" else ("/jpigp/", "AssetsIFRS")
-    totals = []
+    totals = set()
     candidates = []
     for f in root:
         ref = f.get("contextRef")
@@ -123,14 +124,33 @@ def validate_correction(report, root, basis, scope, contexts):
             continue
         definitions = dimensions.get(ref)
         candidates.append((f.tag, ref, definitions, f.text))
-        if definitions == [[]] and contexts.get(ref) == expected:
-            totals.append(f)
+        if contexts.get(ref) != expected or not definitions or len(definitions) != 1:
+            continue
+        members = definitions[0]
+        if use_solo:
+            if ref != ctx:
+                continue
+            if members:
+                if len(members) != 1:
+                    continue
+                axis, member = members[0]
+                if ((axis or "").split(":")[-1] != "ConsolidatedOrNonConsolidatedAxis" or
+                        member.split(":")[-1] != "NonConsolidatedMember"):
+                    continue
+        elif members:
+            continue
+        try:
+            value = Decimal(f.text or "NaN")
+        except InvalidOperation:
+            continue
+        if value.is_finite():
+            totals.add(value)
     checks = {
         "issuer": issuers == [report["edinetCode"]],
         "business": "DescriptionOfBusinessTextBlock" in narrative,
         "risks": "BusinessRisksTextBlock" in narrative,
         "balance period": contexts.get(ctx) == expected,
-        "assets": len(totals) == 1 and Decimal(totals[0].text or "NaN").is_finite(),
+        "assets": len(totals) == 1,
     }
     failed = [name for name, ok in checks.items() if not ok]
     if failed:
@@ -259,7 +279,7 @@ def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None
     return rows
 
 
-EXTRACTOR = 11
+EXTRACTOR = 12
 
 
 def stage_periods(batch, issuer_ref, rows):

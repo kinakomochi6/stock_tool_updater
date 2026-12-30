@@ -211,3 +211,49 @@ def test_correction_selects_plain_context_even_when_canonical_is_dimensioned():
     payload = asset_filing(member, extra_ref="other")
     row, = t.annual_series(choose(amend), lambda _: payload)
     assert row["facts"]["assets"]["tag"] == "TotalAssetsSummaryOfBusinessResults"
+
+
+@pytest.mark.parametrize("second", ["100556000000.0", "100556000001"])
+def test_group_correction_distinct_asset_values(second):
+    group = (("false", "true"),
+             ("NetIncomeLossSummary", "ProfitLossAttributableToOwnersOfParentSummary"),
+             ("</xbrl>", """
+              <context id="CurrentYearInstant_NonConsolidatedMember"><instant>2025-12-31</instant></context>
+              <context id="CurrentYearDuration_NonConsolidatedMember">
+                <startDate>2025-01-01</startDate><endDate>2025-12-31</endDate>
+              </context></xbrl>"""))
+    payload = modified_filing(
+        None, *group,
+        ("100000000</f:Assets>", f"""100556000000</f:Assets>
+        <f:Assets xmlns:f="x/jppfs/x" contextRef="CurrentYearInstant" unitRef="JPY">{second}</f:Assets>"""))
+    if second == "100556000001":
+        with pytest.raises(ValueError, match=r"assets\(JPY\)=2"):
+            t.annual_series(choose(amend), lambda _: payload)
+    else:
+        row, = t.annual_series(choose(amend), lambda _: payload)
+        assert row["facts"]["assets"]["value"] == 100000000
+    plain, = t.annual_series(choose(), lambda _: payload)
+    baseline, = t.annual_series(choose(), lambda _: modified_filing(None, *group))
+    assert t.effective_values(plain) == t.effective_values(baseline)
+
+
+@pytest.mark.parametrize("solo_asset", [True, False])
+def test_solo_correction_uses_own_balance_context(solo_asset):
+    ref = "CurrentYearInstant_NonConsolidatedMember"
+    payload = modified_filing(
+        "balance" if solo_asset else None,
+        ("</xbrl>", f"""
+        <context id="{ref}"><instant>2025-12-31</instant><scenario>
+          <explicitMember dimension="f:ConsolidatedOrNonConsolidatedAxis">f:NonConsolidatedMember</explicitMember>
+        </scenario></context>
+        <p:NetAssetsSummaryOfBusinessResults contextRef="{ref}" unitRef="JPY">50</p:NetAssetsSummaryOfBusinessResults>
+        <p:TotalAssetsSummaryOfBusinessResults contextRef="{ref}" unitRef="JPY">123</p:TotalAssetsSummaryOfBusinessResults>
+        """ + (f'<f:Assets xmlns:f="x/jppfs/x" contextRef="{ref}" unitRef="JPY">2872793000</f:Assets>'
+               if solo_asset else "") + "</xbrl>"))
+    if not solo_asset:
+        with pytest.raises(ValueError, match=r"assets\(JPY\)=0"):
+            t.annual_series(choose(amend), lambda _: payload)
+        return
+    row, = t.annual_series(choose(amend), lambda _: payload)
+    assert row["scope"] == "solo"
+    assert row["facts"]["assets"]["value"] == 123
