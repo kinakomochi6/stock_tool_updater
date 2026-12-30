@@ -1,5 +1,6 @@
 """Manual, bounded EDINET backfill. No scheduled entry point."""
 import json
+import quota
 import os
 import re
 import time
@@ -207,16 +208,27 @@ def main():
     docs = index_days(db, dates(today-timedelta(days=3650), today-timedelta(days=1)),
                       app.fetch_edinet_day_json, apply)
     failures = []
+    streak = saved = existing = previews = 0
     for i, code in enumerate(codes, 1):
         start = time.monotonic()
         try:
             issuer, reports = select(docs, code, resolve_mapping(db, code, mapping, filers))
             status = process(db, code, issuer, reports, app.download_edinet_zip,
                              lambda c: market_snapshot(app.yf.Ticker(c+".T"), today.isoformat(), allow_empty=True), apply)
+            streak = 0
+            saved += status == "保存"
+            existing += status == "処理済み"
+            previews += status == "試算"
         except Exception as exc:
+            streak = streak + 1 if quota.exhausted(exc) else 0
             failures.append(code)
             status = f"保留 {type(exc).__name__}: {' '.join(str(exc).splitlines())}"
         print(f"{i}/{len(codes)} {code} {status} {time.monotonic()-start:.1f}s", flush=True)
+        if streak >= quota.LIMIT:
+            quota.summary(f"[枠切れ停止] {quota.REASON} {streak}社連続 "
+                          f"保存済み={saved + existing} (新規保存={saved} 処理済み={existing}) "
+                          f"試算={previews} 保留={len(failures)} 未試行={len(codes)-i}")
+            break
     if failures:
         raise RuntimeError(f"要再確認 {failures}")
 

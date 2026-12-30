@@ -20,6 +20,7 @@ import json
 import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlparse
 from bs_test_sets import BS_TEST_SETS, get_test_set_codes
+import quota
 import registry as registry_mod
 import delta_plan
 from sectors import SUPPLEMENT, valid_sector
@@ -6699,7 +6700,9 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
                     registry_mod.REGISTRY_COLLECTION
                 ).document(str(code)).get()
                 prev_doc = snap.to_dict() or {}
-            except Exception:
+            except Exception as exc:
+                if getattr(args, "queue_file", None) and quota.exhausted(exc):
+                    raise
                 prev_doc = {}
 
         def _retry_fields(prev_part, state):
@@ -6824,6 +6827,7 @@ def _record_company_registry(registry_db, run_id, epoch, *, args, code,
             " -> [REGISTRY] 台帳記録に失敗しましたが処理は続行します: "
             f"{type(exc).__name__}: {exc}"
         )
+        return exc
 
 
 def _load_snapshot_days(directory):
@@ -7487,6 +7491,9 @@ def main():
             "全件更新を許可する場合は ALLOW_FULL_FIRESTORE_WRITE=1 を設定してください。"
         )
     
+    if plan and nightly.skip_after_stop(plan, args.shard_index, args.total_shards):
+        return
+
     # Firebase接続
     collection_ref = None
     if args.dry_run:
@@ -7656,6 +7663,8 @@ def main():
         from history_v5 import OwnershipProbe
         probe = OwnershipProbe()
     financial_update_failures = []
+    streak = processed = 0
+    quota_errors = []
     for i, code in enumerate(target_codes, 1):
         print(f"\n[{i}/{total_count}] {code} 処理中...")
         comp_info = info_dict.get(code, {})
@@ -8065,7 +8074,7 @@ def main():
                     with open(f"writes-{args.shard_index}.txt", "a") as log:
                         print(code, file=log)
 
-            _record_company_registry(
+            registry_error = _record_company_registry(
                 registry_db, registry_run_id, registry_epoch,
                 args=args, code=code, searcher=searcher,
                 bs_doc_id=bs_doc_id, bs_quality=bs_quality,
@@ -8076,6 +8085,8 @@ def main():
                 log_detail=bool(requested_codes) or args.debug_bs,
             )
 
+            if plan and registry_error is None:
+                processed += 1
             if not args.bs_only:
                 print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data['4年平均自社株買い_億']}億円")
             if bs_quality.get("publish_bs_values", False):
@@ -8095,21 +8106,43 @@ def main():
             if getattr(args, "v5_shadow", False):
                 raise
             print(f" -> [エラー] {code} の処理中にエラーが発生しました: {e}")
-            _record_company_registry(
-                registry_db, registry_run_id, registry_epoch,
-                args=args, code=code, searcher=searcher,
-                bs_doc_id=locals().get("bs_doc_id"),
-                bs_quality=locals().get("bs_quality") or {"status": "error"},
-                conclusive=False, document_status=None,
-                re_doc_id=locals().get("re_doc_id"),
-                combined_data=locals().get("combined_data") or {},
-                write_done=False, error=e,
-                log_detail=bool(requested_codes) or args.debug_bs,
-            )
+            if plan and quota.exhausted(e):
+                # 保存失敗時に追加の台帳書き込みで枠を消費しない。
+                registry_error = e
+            else:
+                registry_error = _record_company_registry(
+                    registry_db, registry_run_id, registry_epoch,
+                    args=args, code=code, searcher=searcher,
+                    bs_doc_id=locals().get("bs_doc_id"),
+                    bs_quality=locals().get("bs_quality") or {"status": "error"},
+                    conclusive=False, document_status=None,
+                    re_doc_id=locals().get("re_doc_id"),
+                    combined_data=locals().get("combined_data") or {},
+                    write_done=False, error=e,
+                    log_detail=bool(requested_codes) or args.debug_bs,
+                )
             if args.bs_only and not args.dry_run:
                 raise
             
+        if plan:
+            if quota.exhausted(registry_error):
+                quota_errors.append(code)
+                streak += 1
+                if streak >= quota.LIMIT:
+                    break
+            else:
+                streak = 0
         time.sleep(1 if args.bs_only else 2)  # EDINET/API制限対策
+
+    if plan and quota_errors:
+        stopped = streak >= quota.LIMIT
+        remaining = target_codes[i:]
+        nightly.save_quota(plan, args.shard_index, args.total_shards, quota_errors, remaining, stopped)
+        label = "枠切れ停止" if stopped else "枠切れ"
+        quota.summary(f"[{label}] {quota.REASON} 連続={streak} 処理済み={processed} "
+                      f"未処理={total_count-processed} 未試行={len(remaining)}")
+        if stopped:
+            return
 
     if financial_update_failures:
         failed_codes = ", ".join(code for code, _ in financial_update_failures)

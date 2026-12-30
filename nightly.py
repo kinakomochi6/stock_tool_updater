@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import quota
 import registry
 from edinet_delta import checked, fingerprint
 
@@ -83,10 +84,57 @@ def load_plan(path):
     return plan
 
 
-def reconcile(plan, ledger, receipts, writes):
+def save_quota(plan, shard, total, errors, remaining, stopped):
+    data = dict(run=plan["run"], shard=shard, total=total, errors=errors,
+                remaining=remaining, stopped=stopped)
+    Path(f"quota-{shard}.json").write_text(json.dumps(data))
+
+
+def shard_codes(plan, shard, total):
+    n = len(plan["work"])
+    return plan["work"][n*shard//total:n*(shard+1)//total]
+
+
+def skip_after_stop(plan, shard, total):
+    for path in Path("prior-writes").glob("quota-*.json"):
+        prior = json.loads(path.read_text())
+        if (prior["run"] == plan["run"] and prior["total"] == total
+                and prior["shard"] != shard and prior["stopped"]):
+            codes = shard_codes(plan, shard, total)
+            save_quota(plan, shard, total, [], codes, False)
+            quota.summary(f"[枠切れ停止] {quota.REASON} 先行シャード停止 "
+                          f"処理済み=0 未処理={len(codes)} 未試行={len(codes)}")
+            return True
+    return False
+
+
+def reconcile(plan, ledger, receipts, writes, reports=()):
+    errors, remaining = set(), set()
+    stopped = []
+    for report in reports:
+        shard, total = report["shard"], report["total"]
+        if not 0 <= shard < total:
+            raise ValueError("invalid quota shard")
+        codes = shard_codes(plan, shard, total)
+        tail = report["remaining"]
+        attempted = codes[:len(codes)-len(tail)]
+        failed = report["errors"]
+        if (report["run"] != plan["run"]
+                or attempted + tail != codes or not set(failed) <= set(attempted)
+                or (tail and not report["stopped"] and (attempted or not any(
+                    r["stopped"] and r["total"] == total for r in reports)))
+                or (report["stopped"] and (len(failed) < quota.LIMIT
+                    or failed[-quota.LIMIT:] != attempted[-quota.LIMIT:]))):
+            raise ValueError("invalid quota report")
+        errors.update(failed)
+        remaining.update(tail)
+        if report["stopped"]:
+            stopped.append(shard)
+    # A post-transaction history write can fail after a valid receipt.
+    carry = remaining | (errors - receipts)
     work = set(plan["work"])
     counts = Counter(writes)
-    missed = work - receipts
+    missed = work - receipts - carry
     mismatch = (receipts | set(counts)) - work
     duplicate = {c for c, n in counts.items() if n > 1}
     quarantined, retries = set(), set()
@@ -96,6 +144,11 @@ def reconcile(plan, ledger, receipts, writes):
         change = doc.get("revision", 0) - expected["revision"]
         if change > 1:
             duplicate.add(code)
+        if code in carry:
+            if change or doc.get("runId") == plan["run"] or (
+                    code in remaining and (code in receipts or code in counts)):
+                mismatch.add(code)
+            continue
         if change != int(active) or (doc.get("runId") == plan["run"]) != active:
             mismatch.add(code)
         for part in ("bs", "note"):
@@ -120,6 +173,9 @@ def reconcile(plan, ledger, receipts, writes):
     failed = (missed | mismatch | duplicate) & plan["expected"].keys()
     return dict(queued=len(plan["queue"]), planned=len(work),
                 processed=len(work & receipts & set(counts)),
+                stop_reason=quota.REASON if stopped else None, stopped_shards=sorted(stopped),
+                unprocessed=len(carry), carry_over=sorted(carry), unattempted=len(remaining),
+                partial_writes=sorted(carry & counts.keys()),
                 skipped=len(plan["expected"])-len(work),
                 quarantined=len(quarantined), retry=len(retries),
                 registry_matched=len(plan["expected"]) - len(failed),
@@ -133,7 +189,10 @@ def audit(db):
     receipts = {s.id for s in ref.collection("receipts").stream() if s.to_dict().get("complete")}
     writes = [code for path in Path("writes").glob("*.txt")
               for code in path.read_text().splitlines()]
-    report = reconcile(plan, ledger, receipts, writes)
+    reports = [json.loads(path.read_text()) for path in Path("writes").glob("quota-*.json")]
+    report = reconcile(plan, ledger, receipts, writes, reports)
+    if report["unprocessed"]:
+        quota.summary(f'未処理（次回引き継ぎ） {report["unprocessed"]}社 / {quota.REASON}')
     print(json.dumps(report))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
         print("~~~json", json.dumps(report, indent=2), "~~~", sep="\n", file=stream)
