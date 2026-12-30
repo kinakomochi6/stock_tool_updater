@@ -71,7 +71,7 @@ def test_correction():
     fetch.assert_called_once_with("amended")
     assert {f["docID"] for f in rows[0]["facts"].values()} == {"amended"}
     assert t.display_values(rows[0], {})["純利益_億"] == 1
-    for omit in ("issuer", "balance", "income", "buy", "DescriptionOfBusinessTextBlock"):
+    for omit in ("issuer", "balance", "income", "dividend", "financing_cf", "DescriptionOfBusinessTextBlock"):
         with pytest.raises(ValueError, match="review"):
             t.annual_series(choose(amend), lambda _: filing(omit))
     with pytest.raises(ValueError, match="review"):

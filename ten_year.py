@@ -1,6 +1,6 @@
 """Private annual observations. All dates are ISO dates, newest period first."""
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 from math import isfinite
@@ -36,11 +36,17 @@ def periods(reports):
     return rows, [by_end[date.fromisoformat(row["end"])] for row in rows]
 
 
-def read_report(payload):
+def read_report(payload, fallback=None):
     with ZipFile(BytesIO(payload)) as archive:
         name, = [n for n in archive.namelist() if "PublicDoc/" in n and n.endswith(".xbrl")]
         root = ET.fromstring(archive.read(name))
     dei = {f.tag.split("}")[-1]: (f.text or "").strip() for f in root if "/jpdei/" in f.tag}
+    if fallback:
+        if not dei.get("AccountingStandardsDEI"):
+            dei["AccountingStandardsDEI"] = fallback["basis"]
+        flag = "WhetherConsolidatedFinancialStatementsArePreparedDEI"
+        if not dei.get(flag):
+            dei[flag] = "true" if fallback["scope"] == "group" else "false"
     basis = dei["AccountingStandardsDEI"]
     scope = {"true": "group", "1": "group", "false": "solo", "0": "solo"}[
         dei["WhetherConsolidatedFinancialStatementsArePreparedDEI"]]
@@ -94,21 +100,66 @@ def validate_correction(report, root, basis, scope, contexts):
     narrative = {f.tag.split("}")[-1] for f in root
                  if "/jpcrp/" in f.tag and f.text and f.text.strip()}
     ctx = "CurrentYearInstant"
-    if scope == "solo" and ctx+"_NonConsolidatedMember" in contexts:
+    use_solo = scope == "solo" and ctx+"_NonConsolidatedMember" in contexts
+    if use_solo:
         ctx += "_NonConsolidatedMember"
-    asset = "/jpigp/", "AssetsIFRS"
-    if basis == "Japan GAAP":
-        asset = "/jppfs/", "Assets"
-    totals = [f for f in root if asset[0] in f.tag and f.tag.endswith("}"+asset[1])
-              and f.get("contextRef") == ctx and f.get("unitRef") == "JPY"]
-    if (issuers != [report["edinetCode"]]
-            or not {"DescriptionOfBusinessTextBlock", "BusinessRisksTextBlock"} <= narrative
-            or contexts.get(ctx) != (None, report["periodEnd"])
-            or len(totals) != 1 or not Decimal(totals[0].text or "NaN").is_finite()):
-        raise ValueError(f"partial correction requires review: {report['docID']}")
+    expected = (None, report["periodEnd"])
+    # Dimensions belong to a context definition, never to individual facts
+    # sharing its ID. Duplicate definitions cannot be resolved by document order.
+    dimensions = {}
+    for context in root.findall("{*}context"):
+        ref = context.attrib["id"]
+        members = [(m.get("dimension"), "".join(m.itertext()).strip()) for m in context.iter()
+                   if m.tag.split("}")[-1] in ("explicitMember", "typedMember")]
+        dimensions.setdefault(ref, []).append(members)
+
+    asset = ("/jppfs/", "Assets") if basis == "Japan GAAP" else ("/jpigp/", "AssetsIFRS")
+    totals = set()
+    candidates = []
+    for f in root:
+        ref = f.get("contextRef")
+        if (asset[0] not in f.tag or not f.tag.endswith("}"+asset[1]) or
+                f.get("unitRef") != "JPY" or not ref or
+                (ref != ctx and contexts.get(ref) != expected)):
+            continue
+        definitions = dimensions.get(ref)
+        candidates.append((f.tag, ref, definitions, f.text))
+        if contexts.get(ref) != expected or not definitions or len(definitions) != 1:
+            continue
+        members = definitions[0]
+        if use_solo:
+            if ref != ctx:
+                continue
+            if members:
+                if len(members) != 1:
+                    continue
+                axis, member = members[0]
+                if ((axis or "").split(":")[-1] != "ConsolidatedOrNonConsolidatedAxis" or
+                        member.split(":")[-1] != "NonConsolidatedMember"):
+                    continue
+        elif members:
+            continue
+        try:
+            value = Decimal(f.text or "NaN")
+        except InvalidOperation:
+            continue
+        if value.is_finite():
+            totals.add(value)
+    checks = {
+        "issuer": issuers == [report["edinetCode"]],
+        "business": "DescriptionOfBusinessTextBlock" in narrative,
+        "risks": "BusinessRisksTextBlock" in narrative,
+        "balance period": contexts.get(ctx) == expected,
+        "assets": len(totals) == 1,
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise ValueError(f"full correction requires review: {report['docID']} {failed} "
+                         f"{basis}/{scope} {ctx}={contexts.get(ctx)} assets(JPY)={len(totals)} "
+                         f"candidates(tag,context,dimensions,value)={candidates}")
 
 
-def collect(reports, download, selectors, offsets=(0, 5)):
+def collect(reports, download, selectors, offsets=(0, 5), *, amendment_base=None):
     rows, chain = periods(reports)
     for offset in offsets:
         if offset >= len(rows):
@@ -116,8 +167,8 @@ def collect(reports, download, selectors, offsets=(0, 5)):
         doc = chain[offset]["docID"]
         payload = download(doc)
         checksum = sha256(payload).hexdigest()
-        basis, scope, contexts, root = read_report(payload)
-        if str(chain[offset].get("docTypeCode")) == "130":
+        basis, scope, contexts, root = read_report(payload, amendment_base)
+        if amendment_base is None and str(chain[offset].get("docTypeCode")) == "130":
             validate_correction(chain[offset], root, basis, scope, contexts)
         if offset == 0:
             for row in rows:
@@ -159,6 +210,9 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                            if "/"+taxonomy+"/" in f.tag and
                            (f.get("unitRef") == unit or
                             (key == "employees" and f.get("unitRef") == "pure"))]
+                if amendment_base is not None and not matches and any(
+                        "/"+taxonomy+"/" in f.tag for f in index.get((ctx, tag), ())):
+                    row["issues"][key] = f"wrong unit in {ctx}, expected {unit}"
                 source = None
                 if key in ("sales", "operating"):
                     candidates = annual_candidates(basis, key, taxonomy, tag, i)
@@ -178,6 +232,21 @@ def collect(reports, download, selectors, offsets=(0, 5)):
                            and f.tag.split("}")[-1] in searched for f in root):
                         label = "purchase" if key == "buy" else "dividend"
                         row["issues"][key] = f"unusable {label} fact"
+                    elif (key == "buy" and str(chain[offset].get("docTypeCode")) == "130"
+                          and amendment_base is None):
+                        # A different CF element or dimension may carry the purchase.
+                        candidates = []
+                        for f in root:
+                            ref = f.get("contextRef", "")
+                            name = f.tag.split("}")[-1]
+                            if (ref.startswith(prefix) or contexts.get(ref) == expected) and (
+                                    name in searched or re.search(
+                                        r"(Purchase|Acquisition).*Treasury(Stock|Shares).*CF", name)):
+                                candidates.append((name, ref, f.get("unitRef")))
+                        if candidates:
+                            row["issues"][key] = f"ambiguous purchase facts: {candidates}"
+                        else:
+                            row["buy_absent_in"] = doc
                     else:
                         row[f"{key}_absent_in"] = doc
                 try:
@@ -210,7 +279,7 @@ def collect(reports, download, selectors, offsets=(0, 5)):
     return rows
 
 
-EXTRACTOR = 9
+EXTRACTOR = 12
 
 
 def stage_periods(batch, issuer_ref, rows):
@@ -257,7 +326,7 @@ def summary(basis, scope):
 
 
 PARENT = {"dps", "interim", "payout", "capital", "shares"}
-INSTANT = {"assets", "equity", "owners", "cash", "bps", "equity_ratio",
+INSTANT = {"shareholders", "reserve", "assets", "equity", "owners", "cash", "bps", "equity_ratio",
            "employees", "capital", "shares"}
 UNITS = {**dict.fromkeys(("eps", "bps", "diluted", "dps", "interim"), "JPYPerShares"),
          **dict.fromkeys(("roe", "equity_ratio", "reported_per", "payout"), "pure"),
@@ -315,6 +384,12 @@ def statements(basis, scope):
                  "DividendsPaidFinCFIFRS"),
     }
     fields = summary(basis, scope)
+    for key in ("roe", "reported_per", "equity_ratio"):
+        fields.pop(key, None)
+    if basis == "Japan GAAP":
+        fields["shareholders"] = ("jppfs", "ShareholdersEquity", "JPY", 2)
+        reserve = "ValuationAndTranslationAdjustments" if scope == "solo" else "AccumulatedOtherComprehensiveIncome"
+        fields["reserve"] = ("jppfs", reserve, "JPY", 2)
     if basis in tags:
         taxonomy, operating, buy, dividend = tags[basis]
         for key, tag in dict(operating=operating, buy=buy, dividend=dividend).items():
@@ -322,35 +397,92 @@ def statements(basis, scope):
     return fields
 
 
+def _current(report, download):
+    doc = report["docID"]
+    payload = download(doc)
+    if str(report.get("docTypeCode")) != "130" or not report.get("original"):
+        return _annual_block([report], lambda _: payload)[0]
+
+    original = report["original"]
+    base = None
+    try:
+        basis, scope, contexts, root = read_report(payload)
+    except KeyError:
+        base = _annual_block([original], download)[0]
+        basis, scope, contexts, root = read_report(payload, base)
+    issuers = [f.text.strip() for f in root if "/jpdei/" in f.tag
+               and f.tag.endswith("}EDINETCodeDEI") and f.text]
+    if issuers != [report["edinetCode"]]:
+        raise ValueError(f"issuer requires review: {doc}")
+    # A full filing with incomplete financial statements still requires review.
+    narrative = {f.tag.split("}")[-1] for f in root if "/jpcrp/" in f.tag and f.text}
+    has_balance = any(f.tag.endswith(("}Assets", "}AssetsIFRS")) for f in root)
+    sections = {"DescriptionOfBusinessTextBlock", "BusinessRisksTextBlock"} & narrative
+    if (has_balance and sections) or len(sections) == 2:
+        return _annual_block([report], lambda _: payload)[0]
+
+    if base is None:
+        base = _annual_block([original], download)[0]
+    if not basis:
+        basis = base["basis"]
+    if (basis, scope) != (base["basis"], base["scope"]):
+        raise ValueError(f"partial correction requires review: {doc} basis/scope "
+                         f"{basis}/{scope} original={base['basis']}/{base['scope']}")
+    for ctx, dates in contexts.items():
+        if ctx.removesuffix("_NonConsolidatedMember") in ("CurrentYearInstant", "CurrentYearDuration"):
+            start = report["periodStart"] if "Duration" in ctx else None
+            if dates != (start, report["periodEnd"]):
+                raise ValueError(f"correction period requires review: {doc} {ctx}={dates} expected={(start, report['periodEnd'])}")
+    patch, = collect([report], lambda _: payload, statements, amendment_base=base)
+    if any(issue != "missing or mismatched period" for issue in patch["issues"].values()):
+        raise ValueError(f"invalid correction requires review: {doc} {patch['issues']}")
+    for key, fact in patch["facts"].items():
+        base["facts"][key] = fact
+        base["issues"].pop(key, None)
+        base.pop(key+"_absent_in", None)
+    if "eps" in patch["facts"]:
+        base["eps_sources"] = patch["eps_sources"]
+    base["provenance"] = [original["docID"], doc]
+    return base
+
+
 def annual_series(reports, download):
     rows, chain = periods(reports)
-    if not any(r.get("skipCorrection") or str(r.get("docTypeCode")) == "130" for r in chain[1:]):
-        return _annual_block(chain, download)
+    if not any(r.get("skipCorrection") or str(r.get("docTypeCode")) == "130" for r in chain):
+        cache = {}
 
-    # Isolate each current year from comparative facts on either side of a correction.
-    rows[0], = _annual_block(chain[:1], download)
-    basis, scope = rows[0]["basis"], rows[0]["scope"]
-    for i, report in enumerate(chain[1:], 1):
-        row = rows[i]
-        row.update(basis=basis, scope=scope)
+        def fetch(doc):
+            if doc not in cache:
+                cache[doc] = download(doc)
+            return cache[doc]
+
+        block = _annual_block(chain, fetch)
+        boundary = next((i for i, row in enumerate(block)
+                         if "basis/scope change" in row["issues"].values()), len(block))
+        if boundary == len(block):
+            return block
+        # The preceding comparison may already be outside the new scope.
+        for i in range(max(0, boundary - 1), len(block)):
+            current = _current(chain[i], fetch)
+            if current["facts"] or not block[i]["facts"]:
+                block[i] = current
+        return block
+
+    # Never bridge an amendment or a change of scope with comparative facts.
+    for i, report in enumerate(chain):
         doc = report["docID"]
+        if i:
+            rows[i].update(basis=rows[0]["basis"], scope=rows[0]["scope"])
         if report.get("skipCorrection"):
-            row["issues"]["correction"] = f"unusable correction for {doc}"
+            rows[i]["issues"]["correction"] = f"unusable correction for {doc}"
             continue
-        payload = download(doc)
         try:
-            current, = _annual_block([report], lambda _: payload)
+            rows[i] = _current(report, download)
         except (ValueError, KeyError, ArithmeticError, ET.ParseError, BadZipFile) as exc:
-            if str(report.get("docTypeCode")) != "130":
+            if not i or str(report.get("docTypeCode")) != "130":
                 raise
-            row["issues"]["correction"] = f"incomplete correction: {doc}"
-            print("[訂正期欠測]", doc, row["end"], exc)
-            continue
-        if (current["basis"], current["scope"]) != (basis, scope):
-            key = "correction" if str(report.get("docTypeCode")) == "130" else doc
-            row["issues"][key] = "basis/scope change"
-            continue
-        rows[i] = current
+            rows[i]["issues"]["correction"] = f"incomplete correction: {doc}"
+            print("[訂正期欠測]", doc, rows[i]["end"], exc)
     return rows
 
 
@@ -361,6 +493,8 @@ def _annual_block(reports, download):
         required = {"sales", "income", "ordinary", "eps", "assets", "equity", "operating",
                     "operating_cf", "investing_cf", "financing_cf", "buy", "dividend"}
         missing = required - rows[0]["facts"].keys()
+        if missing == {"buy"} and "buy" in effective_values(rows[0]):
+            missing.clear()
         if missing or rows[0]["issues"]:
             raise ValueError(f"incomplete correction requires review: {sorted(missing)} {rows[0]['issues']}")
         print("[全文訂正採用]", reports[0]["docID"], rows[0]["end"])
@@ -524,7 +658,14 @@ def consolidated_payout(row, market):
     return None
 
 
-def display_values(row, market):
+def owners_equity(facts):
+    if "owners" in facts:
+        return facts["owners"]
+    if "shareholders" in facts and "reserve" in facts:
+        return facts["shareholders"] + facts["reserve"]
+
+
+def display_values(row, market, previous=None):
     if not row["normal"] or "correction" in row["issues"]:
         return {}
     facts = effective_values(row)
@@ -543,6 +684,20 @@ def display_values(row, market):
         elif label.endswith("_pct"):
             value *= 100
         values[label] = value
+    if not values:
+        return {}
+    owners = owners_equity(facts)
+    if owners is not None:
+        if facts.get("assets", 0) > 0:
+            values["自己資本比率_pct"] = 100 * owners / facts["assets"]
+        opening = None
+        if (previous and previous["normal"] and previous["basis"] == row["basis"]
+                and previous["scope"] == row["scope"]
+                and date.fromisoformat(previous["end"]) + timedelta(days=1) == date.fromisoformat(row["start"])):
+            opening = owners_equity(effective_values(previous))
+        average = owners if opening is None else (opening + owners) / 2
+        if average > 0 and "income" in facts:
+            values["ROE_pct"] = 100 * facts["income"] / average
     if "assets" in facts and "equity" in facts:
         values["負債_億"] = values["総資産_億"]-values["純資産_億"]
     if "buy" in facts and "dividend" in facts:
@@ -578,5 +733,11 @@ def display_values(row, market):
 
 
 def display_json(rows, market):
-    series = {row["end"]: display_values(row, market) for row in reversed(rows[:10])}
+    series = {}
+    previous = None
+    for row in reversed(rows[:10]):
+        values = display_values(row, market, previous)
+        if values:
+            series[row["end"]] = values
+        previous = row if values else None
     return json.dumps(series, ensure_ascii=False, allow_nan=False, separators=(",", ":"))

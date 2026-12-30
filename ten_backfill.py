@@ -1,4 +1,5 @@
 """Manual, bounded EDINET backfill. No scheduled entry point."""
+import json
 import os
 import re
 import time
@@ -89,7 +90,7 @@ def select(docs, code, mapping):
             raise ValueError(f"disclosure requires review: {doc}")
         selected[doc] = r
 
-    # A correction can be partial. Never use the original or bridge a corrected period.
+    # Retain the validated parent for sparse amendments.
     corrections = {}
     for doc, r in selected.items():
         if str(r["docTypeCode"]) == "120":
@@ -122,7 +123,7 @@ def select(docs, code, mapping):
                 annuals.append(dict(original, skipCorrection=True))
             continue
         annuals.remove(originals[0])
-        annuals.append(dict(amendment, periodStart=originals[0]["periodStart"], periodEnd=end))
+        annuals.append(dict(amendment, original=originals[0], periodStart=originals[0]["periodStart"], periodEnd=end))
     if not annuals:
         raise ValueError("no annual reports")
     return issuer, sorted(annuals, key=lambda r: r["periodEnd"], reverse=True)
@@ -135,7 +136,9 @@ def signature(code, reports):
 def outputs(rows, market):
     if not market["close"] and market.get("status") != "empty":
         raise ValueError("empty market series")
-    out = earnings(rows) | operations(rows) | market_metrics(rows, market)
+    # Do not pool unlike standards or consolidation scopes in one statistic.
+    comparable = [r for r in rows if (r["basis"], r["scope"]) == (rows[0]["basis"], rows[0]["scope"])]
+    out = earnings(comparable) | operations(comparable) | market_metrics(comparable, market)
     out["年次系列_json"] = display_json(rows, market)
     if set(out) != set(FIELDS["ten_year"]):
         raise ValueError("ownership mismatch")
@@ -145,13 +148,21 @@ def outputs(rows, market):
 def publish(db, ref, previous, code, reports, rows, market):
     out = outputs(rows, market)
     batch = db.batch()
-    stage_periods(batch, ref, rows)
+    counts = {end: len(values) for end, values in json.loads(out["年次系列_json"]).items()}
+    rows = [row for row in rows if row["end"] in counts]
+    if not rows:
+        raise ValueError("no usable observations")
+    saved = previous.to_dict() or {}
+    versions = {p["version"] for p in saved.get("periods", [])}
+    entries = [dict(end=r["end"], items=counts[r["end"]],
+                    key="_".join(r[k] for k in ("start", "end", "scope", "basis")),
+                    version=digest(dict(r, extractor=EXTRACTOR))) for r in rows]
+    stage_periods(batch, ref, [r for r, p in zip(rows, entries) if p["version"] not in versions])
     mid = digest(market)
-    batch.set(ref.collection("markets").document(mid), market)
+    if mid != saved.get("market"):
+        batch.set(ref.collection("markets").document(mid), market)
     state = dict(code=code, reports=reports, market=mid, applied=signature(code, reports),
-                 revision=(previous.to_dict() or {}).get("revision", 0)+1,
-                 periods=[dict(end=r["end"], key="_".join(r[k] for k in ("start", "end", "scope", "basis")),
-                               version=digest(dict(r, extractor=EXTRACTOR))) for r in rows])
+                 revision=saved.get("revision", 0)+1, periods=entries)
     if previous.exists:
         batch.update(ref, state, option=db.write_option(last_update_time=previous.update_time))
     else:
