@@ -7527,6 +7527,18 @@ def main():
                 now=datetime.datetime.now(datetime.timezone.utc),
             )
         except Exception as exc:
+            if plan:
+                # 台帳の実行状態を確立できないまま会社を書き込むと、
+                # 公開データだけが更新され台帳/receiptが残らない。
+                if quota.exhausted(exc):
+                    remaining = nightly.shard_codes(plan, args.shard_index, args.total_shards)
+                    nightly.save_quota(plan, args.shard_index, args.total_shards,
+                                       [], remaining, True, startup_failure=True)
+                    quota.summary(f"[枠切れ停止] {quota.REASON} 実行状態の記録失敗 "
+                                  f"処理済み=0 未処理={len(remaining)} 未試行={len(remaining)}")
+                    return
+                # 枠切れと確認できない異常も無視せず、当該シャードを失敗させる。
+                raise
             print(
                 "[REGISTRY] 実行状態の記録に失敗しましたが処理は続行します: "
                 f"{type(exc).__name__}: {exc}"
@@ -7864,13 +7876,14 @@ def main():
             existing_doc = zip_bytes = None
             if re_doc_id:
                 re_sec_data = None
-                plan = getattr(args,"v5_plans",{}).get(code)
-                if not args.no_re_cache and (plan is None or plan.reuse):
+                # 夜間キューの plan と V5影照合の個別プランを混同しない。
+                shadow_plan = getattr(args,"v5_plans",{}).get(code)
+                if not args.no_re_cache and (shadow_plan is None or shadow_plan.reuse):
                     existing_doc = fetch_existing_company(readable_ref, code)
                     cache_action, cached_values = decide_re_sec_cache(
                         existing_doc, re_doc_id
                     )
-                    if cache_action == "reuse" and (plan is None or (existing_doc or {}).get("有価証券_含み益_候補_億") is not None):
+                    if cache_action == "reuse" and (shadow_plan is None or (existing_doc or {}).get("有価証券_含み益_候補_億") is not None):
                         re_sec_data = cached_values
                         print(
                             f" -> [隠し資産キャッシュ] 書類 {re_doc_id} は前回と同一のため"
