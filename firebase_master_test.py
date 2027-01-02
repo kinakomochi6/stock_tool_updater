@@ -7453,6 +7453,13 @@ def select_securities_value_with_end(end_iso, doc_id, code, tables,
     )
     return apply_guard_selection(candidates, doc, fallback_yen)
 
+MINKABU_MARKETS = {
+    "東証プライム", "東証スタンダード", "東証グロース",
+    "名証プレミア", "名証メイン", "名証ネクスト",
+    "福証本則", "福証Q-Board", "札証本則", "札証アンビシャス",
+}
+
+
 def resolve_company_profile(code, company_name, market, sector, db, *, fill_name=True):
     if not valid_sector(sector):
         sector = "その他"
@@ -7466,7 +7473,8 @@ def resolve_company_profile(code, company_name, market, sector, db, *, fill_name
                 print(f" -> [警告] {code} 業種補完の読込失敗: {type(exc).__name__}")
 
     needs_name = fill_name and not known_company_name(company_name)
-    if needs_name or sector == "その他":
+    needs_market = (market or "").strip() in ("", "不明", "その他市場")
+    if needs_name or needs_market or sector == "その他":
         try:
             res = requests.get(f"https://minkabu.jp/stock/{code}",
                                headers={
@@ -7481,9 +7489,12 @@ def resolve_company_profile(code, company_name, market, sector, db, *, fill_name
                     title = soup.find('title')
                     if title:
                         company_name = title.text.split(' (')[0].strip() or company_name
-                    label = soup.find('div', class_='stock_label')
-                    if label:
-                        market = label.text.replace(chr(160), ' ').replace(str(code), '').strip()
+                if needs_market:
+                    for label in soup.select(".stock_label"):
+                        parts = label.get_text(" ", strip=True).split()
+                        if len(parts) == 2 and parts[0] == str(code) and parts[1] in MINKABU_MARKETS:
+                            market = parts[1]
+                            break
                 if sector == "その他":
                     for el in soup.find_all(string=re.compile('業種')):
                         if el.strip() == "業種":

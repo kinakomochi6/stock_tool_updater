@@ -59,7 +59,10 @@ def test_minkabu_headers(monkeypatch):
 
 
 @pytest.mark.parametrize("last", ["JPY", "USD"])
-def test_market_order_and_currency(last):
+def test_market_order_and_currency(last, monkeypatch):
+    fallback = Mock(return_value=None)
+    monkeypatch.setattr(backfill, "yahoo_japan_snapshot", fallback)
+
     def ticker(currency):
         obj = Mock(info={"currency": currency}, history_metadata={})
         obj.history.return_value = pd.DataFrame(
@@ -72,6 +75,7 @@ def test_market_order_and_currency(last):
     market = backfill.backfill_market("1234", "2025-01-02", factory)
     assert [c.args[0] for c in factory.call_args_list] == ["1234.T", "1234.N", "1234.S", "1234.F"]
     if last == "JPY":
+        fallback.assert_not_called()
         assert market["close"] == {"2025-01-01": 100}
         assert "1234.F" in market["source"] and "yfinance" in market["source"]
     else:
@@ -86,3 +90,17 @@ def test_first_jpy_history_stops_search():
     market = backfill.backfill_market("1234", "2025-01-02", factory)
     assert factory.call_count == 2
     assert "1234.N" in market["source"]
+
+
+@pytest.mark.parametrize("label, expected", [
+    ("<span>123A</span>&nbsp;名証メイン", "名証メイン"),
+    ("123A 福証Q-Board", "福証Q-Board"),
+    ("123A 名証メイン追加", None),
+    ("123A 未知市場", None),
+    ("123B 東証プライム", None),
+])
+def test_market_only(monkeypatch, label, expected):
+    html = f'<header><div class="stock_label">{label}</div></header><p>123A 東証グロース</p>'
+    monkeypatch.setattr(app.requests, "get", Mock(return_value=Mock(status_code=200, text=html)))
+    profile = app.resolve_company_profile("123A", "企業", "不明", "建設業", None, fill_name=False)
+    assert app.resolved_profile_fields(*profile).get("★市場区分") == expected

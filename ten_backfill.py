@@ -5,7 +5,10 @@ import os
 import re
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from math import isclose, isfinite
+
+import requests
 from zoneinfo import ZoneInfo
 
 from edinet_delta import checked, dates
@@ -194,8 +197,94 @@ def process(db, code, issuer, reports, download, prices, apply=False):
     return "試算"
 
 
+SUFFIXES = (".T", ".N", ".S", ".F")
+YAHOO_JP = "https://finance.yahoo.co.jp"
+SPLIT_FACTORS = (1.5, 2, 3, 4, 5, 10, 100)
+
+
+def yahoo_japan_token(html):
+    # RSC embeds JSON with escaped quotes inside a JavaScript string.
+    match = re.search(r'"jwtToken"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"',
+                      html.replace(r'\"', '"'))
+    return match.group(1) if match else None
+
+
+def inferred_splits(close, unadjusted):
+    ratios = {}
+    previous = None
+    for day in sorted(close):
+        adjustment = close[day] / unadjusted[day]
+        if previous:
+            # A 2-for-1 split changes the adjustment from 0.5 to 1.
+            change = adjustment / previous
+            for factor in SPLIT_FACTORS:
+                if isclose(change, factor, rel_tol=0.001):
+                    ratios[day] = factor
+                    break
+                if isclose(change, 1 / factor, rel_tol=0.001):
+                    ratios[day] = 1 / factor
+                    break
+        previous = adjustment
+    return ratios
+
+
+def yahoo_japan_get(session, url, **kwargs):
+    try:
+        response = session.get(url, timeout=15, **kwargs)
+    except requests.Timeout:
+        response = session.get(url, timeout=15, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+def yahoo_japan_snapshot(symbol, as_of):
+    end = date.fromisoformat(as_of)
+    start = end - timedelta(days=3653 + 14)
+    params = dict(code=symbol, fromDate=start.strftime("%Y%m%d"),
+                  toDate=end.strftime("%Y%m%d"), timeFrameId="d", page=1)
+    close, raw = {}, {}
+    with requests.Session() as session:
+        session.headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        page = yahoo_japan_get(session, f"{YAHOO_JP}/quote/{symbol}/history")
+        token = yahoo_japan_token(page.text)
+        if not token:
+            return None
+        while True:
+            response = yahoo_japan_get(
+                session, YAHOO_JP + "/bff-quote-stocks/v1/ajax/history/price",
+                headers={"x-jwt-token": token}, params=params)
+            data = response.json()["response"]
+            rows = data["history"]["histories"]
+            if not rows:
+                return None
+            for row in rows:
+                try:
+                    day = row["date"]
+                    if not start <= date.fromisoformat(day) <= end:
+                        continue
+                    price, adjusted = (float(str(row["values"][i]).replace(",", ""))
+                                       for i in (3, 5))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                if all(isfinite(p) and p > 0 for p in (price, adjusted)):
+                    raw[day], close[day] = price, adjusted
+            if not data["pager"]["hasNext"]:
+                break
+            if params["page"] >= 200:  # More than ten years even at 20 calendar days/page.
+                return None
+            params = dict(params, page=params["page"] + 1)
+            time.sleep(0.3)
+    if not close:
+        return None
+    ratios = inferred_splits(close, raw)
+    return dict(as_of=as_of, status="ok", source=f"Yahoo!ファイナンス日本 時系列 ({symbol})",
+                close=close, unadjusted=raw, splits=list(ratios), split_ratios=ratios, shares=None)
+
+
 def backfill_market(code, as_of, ticker_factory):
-    for suffix in (".T", ".N", ".S", ".F"):
+    for suffix in SUFFIXES:
         symbol = code + suffix
         try:
             market = market_snapshot(ticker_factory(symbol), as_of,
@@ -205,6 +294,15 @@ def backfill_market(code, as_of, ticker_factory):
             continue
         if market["close"]:
             market["source"] += f" ({symbol})"
+            return market
+    for suffix in SUFFIXES:
+        symbol = code + suffix
+        try:
+            market = yahoo_japan_snapshot(symbol, as_of)
+        except Exception as exc:
+            print(f"{symbol} Yahoo Japan 株価取得失敗: {type(exc).__name__}")
+            continue
+        if market:
             return market
     return empty_market_snapshot(as_of)
 

@@ -39,7 +39,7 @@ def test_priority(get, jpx, stored, expected):
         db.collection.return_value.document.assert_called_once_with("123A")
     assert get.called == (expected == "卸売業")
     assert resolve_company_profile("123A", "名称不明", "", jpx, db) == (
-        "別名", "別市場", expected)
+        "別名", "", expected)
 
 
 @patch("firebase_master_test.requests.get", side_effect=OSError)
