@@ -9,8 +9,10 @@ from datetime import date, datetime, timedelta
 from math import isclose, isfinite
 
 import requests
+from bs4 import BeautifulSoup
 from zoneinfo import ZoneInfo
 
+from yahoo_japan import validated_quote
 from edinet_delta import checked, dates
 from history_v5 import FIELDS
 from ten_year import (EXTRACTOR, annual_series, digest, display_json, earnings, market_metrics,
@@ -276,11 +278,20 @@ def yahoo_japan_snapshot(symbol, as_of):
                 return None
             params = dict(params, page=params["page"] + 1)
             time.sleep(0.3)
-    if not close:
-        return None
+        if not close:
+            return None
+        shares = None
+        try:
+            quote_page = yahoo_japan_get(session, f"{YAHOO_JP}/quote/{symbol}")
+            quote = validated_quote(BeautifulSoup(quote_page.text, "html.parser"), symbol)
+            if quote:
+                shares = quote[2]
+        except Exception:
+            # Current share data is optional even when the quote page fails.
+            pass
     ratios = inferred_splits(close, raw)
     return dict(as_of=as_of, status="ok", source=f"Yahoo!ファイナンス日本 時系列 ({symbol})",
-                close=close, unadjusted=raw, splits=list(ratios), split_ratios=ratios, shares=None)
+                close=close, unadjusted=raw, splits=list(ratios), split_ratios=ratios, shares=shares)
 
 
 def backfill_market(code, as_of, ticker_factory):

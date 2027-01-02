@@ -6151,27 +6151,10 @@ def get_valid_ticker_and_price(code):
     return None, 0
 
 def yahoo_japan_quote(soup, symbol):
-    """Check the displayed yen price against market cap (million yen) and shares."""
-    text = " ".join(soup.stripped_strings)
-    if not re.fullmatch(r"[0-9A-Z]{4}\.[TNSF]", symbol):
-        return None
-    header = re.search(
-        rf"[【〖]{re.escape(symbol)}[】〗].{{0,350}}?\s([\d,]+(?:\.\d+)?)\s*前日比", text
-    )
-    cap = re.search(r"時価総額\s*(?:用語\s*)?([\d,]+)\s*百万円", text)
-    shares = re.search(r"発行済株式数\s*(?:用語\s*)?([\d,]+)\s*株", text)
-    if not (header and cap and shares):
-        return None
-    try:
-        price, millions, count = (
-            float(match[1].replace(",", "")) for match in (header, cap, shares)
-        )
-    except ValueError:
-        return None
-    expected = price * count / 1_000_000
-    if not (min(price, millions, count) > 0 and abs(expected - millions) <= 0.5):
-        return None
-    return price, millions / 100
+    from yahoo_japan import validated_quote
+
+    quote = validated_quote(soup, symbol)
+    return quote[:2] if quote else None
 
 
 def scrape_fallback_data(code):

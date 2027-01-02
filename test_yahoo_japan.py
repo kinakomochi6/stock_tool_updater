@@ -41,13 +41,15 @@ def pages():
 
 
 def test_history(session, pages):
-    session.get.side_effect = [Mock(text=""), history(), requests.Timeout(), *map(page, pages)]
+    session.get.side_effect = [Mock(text=""), history(), requests.Timeout(), *map(page, pages),
+                               requests.HTTPError()]
     ticker = Mock(side_effect=ValueError)
     market = b.backfill_market("1869", "2026-03-31", ticker)
     assert ticker.call_count == 4
-    first, second, timeout, retry, last = session.get.call_args_list
+    first, second, timeout, retry, last, quote = session.get.call_args_list
     assert first.args[0].endswith("/1869.T/history")
     assert second.args[0].endswith("/1869.N/history")
+    assert quote.args[0] == "https://finance.yahoo.co.jp/quote/1869.N"
     assert timeout == retry
     assert retry.kwargs["headers"]["x-jwt-token"] == "a.b.c"
     params = retry.kwargs["params"]
@@ -61,6 +63,20 @@ def test_history(session, pages):
     assert market["close"] == market["unadjusted"] == prices
     assert market["shares"] is None and "1869.N" in market["source"]
     assert t.closing_price(dict(start="2019-04-01", end="2020-03-31"), market) == ("2020-03-27", 990)
+
+
+@pytest.mark.parametrize("cap, expected", [("1,235", 1_000_000), ("1,236", None)])
+def test_snapshot_current_shares(session, pages, cap, expected):
+    html = f"""
+        <h1>テスト【1234.N】</h1><span>1,234.5</span> 前日比 +10
+        <dl><dt>時価総額</dt><dd>用語 {cap} 百万円</dd>
+            <dt>発行済株式数</dt><dd>1,000,000 株</dd></dl>
+    """
+    session.get.side_effect = [history(), *map(page, pages), Mock(text=html)]
+    market = b.yahoo_japan_snapshot("1234.N", "2026-03-31")
+    assert market["status"] == "ok"
+    assert market["close"]["2026-03-31"] == 1734
+    assert market["shares"] == expected
 
 
 def test_failed_candidates(session, pages):
@@ -81,7 +97,7 @@ def test_split_and_per(session):
             dict(date="2025-01-01", values=["", "", "", "1,200", "", "600"]),
             dict(date="2024-03-29", values=["", "", "", "1,000", "", "500"])]
     session.get.side_effect = [history(), page({"response": {
-        "history": {"histories": rows}, "pager": {"hasNext": False}}})]
+        "history": {"histories": rows}, "pager": {"hasNext": False}}}), Mock(text="")]
     market = b.yahoo_japan_snapshot("1234.N", "2026-03-31")
     assert market["splits"] == ["2025-01-02"]
     assert market["split_ratios"] == {"2025-01-02": 2}
