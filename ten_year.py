@@ -523,19 +523,34 @@ def operations(rows):
     return out
 
 
-def market_snapshot(ticker, as_of, *, allow_empty=False):
+def empty_market_snapshot(as_of):
+    return dict(as_of=as_of, status="empty", source="yfinance history(10y)",
+                close={}, unadjusted={}, splits=None, shares=None)
+
+
+def market_snapshot(ticker, as_of, *, allow_empty=False, require_jpy=False):
     history = ticker.history(period="10y", auto_adjust=False)
     if history.empty:
         if allow_empty:
-            return dict(as_of=as_of, status="empty", source="yfinance history(10y)",
-                        close={}, unadjusted={}, splits=None, shares=None)
+            return empty_market_snapshot(as_of)
         raise ValueError("empty market history")
 
     def prices(column):
         return {d.date().isoformat(): float(x) for d, x in history[column].dropna().items()
                 if isfinite(x) and x > 0}
 
-    return dict(as_of=as_of, shares=int(ticker.info.get("sharesOutstanding") or 0),
+    try:
+        info = ticker.info or {}
+    except Exception:
+        if not require_jpy:
+            raise
+        info = {}
+    if require_jpy:
+        metadata = getattr(ticker, "history_metadata", None) or {}
+        currencies = {info.get("currency"), metadata.get("currency")} - {None}
+        if currencies != {"JPY"}:
+            raise ValueError("JPY currency not confirmed")
+    return dict(as_of=as_of, shares=int(info.get("sharesOutstanding") or 0),
                 close=prices("Adj Close"), unadjusted=prices("Close"),
                 **split_history(history),
                 source="yfinance history(10y) Adj Close and Close")

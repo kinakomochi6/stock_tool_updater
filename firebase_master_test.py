@@ -1340,6 +1340,13 @@ def normalize_security_code(code):
     return value[:4] if len(value) >= 4 else value
 
 
+class EdinetCodeMap(dict):
+    """既存のコード対応に、同じCSVから取得した提出者名を添える。"""
+    def __init__(self):
+        super().__init__()
+        self.filer_names = {}
+
+
 def load_edinet_code_map(*, filer_rows=None):
     """Load the official security-code to EDINET-code correspondence table."""
     try:
@@ -1362,7 +1369,7 @@ def load_edinet_code_map(*, filer_rows=None):
         print("[警告] EDINETコード一覧の列構成を確認できませんでした。")
         return {}
 
-    result = {}
+    result = EdinetCodeMap()
     for _, row in frame.iterrows():
         edinet_code = str(row.iloc[0]).strip()
         if filer_rows is not None:
@@ -1370,6 +1377,10 @@ def load_edinet_code_map(*, filer_rows=None):
         security_code = normalize_security_code(row.iloc[11])
         if len(security_code) == 4 and edinet_code:
             result.setdefault(security_code, set()).add(edinet_code)
+            if len(result[security_code]) > 1:
+                result.filer_names.pop(security_code, None)
+            elif name := normalize_filer_name(row.iloc[6]):
+                result.filer_names[security_code] = name
     print(f"EDINETコード一覧を読み込みました: {len(result)} 証券コード")
     return result
 
@@ -1412,13 +1423,28 @@ def filer_name_from_docs(searcher, code):
     return ""
 
 
-def resolve_placeholder_company_name(code, company_name, searcher):
+def known_company_name(name):
+    return bool(str(name or "").strip()) and "不明" not in name and "東証以外" not in name
+
+
+def resolved_profile_fields(name, market, sector):
+    fields = {}
+    if known_company_name(name):
+        fields["★企業名"] = name
+    if (market or "").strip() not in ("", "不明", "その他市場"):
+        fields["★市場区分"] = market
+    if valid_sector(sector):
+        fields["★業種"] = sector
+    return fields
+
+
+def resolve_placeholder_company_name(code, company_name, searcher, filer_names=None):
     """企業名が名称不明プレースホルダの場合だけ、EDINET提出者名で
     置き換える。実名が既にある会社には触らない。"""
-    name = str(company_name or "")
-    if name and "不明" not in name and "東証以外" not in name:
+    if known_company_name(company_name):
         return company_name
-    return filer_name_from_docs(searcher, code) or company_name
+    return (filer_name_from_docs(searcher, code)
+            or (filer_names or {}).get(code) or company_name)
 
 
 def is_tokyo_pro_market(market):
@@ -7439,11 +7465,16 @@ def resolve_company_profile(code, company_name, market, sector, db, *, fill_name
             except Exception as exc:
                 print(f" -> [警告] {code} 業種補完の読込失敗: {type(exc).__name__}")
 
-    needs_name = fill_name and ("不明" in company_name or "東証以外" in company_name)
+    needs_name = fill_name and not known_company_name(company_name)
     if needs_name or sector == "その他":
         try:
             res = requests.get(f"https://minkabu.jp/stock/{code}",
-                               headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
+                               headers={
+                                   "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                                  "Chrome/131.0.0.0 Safari/537.36"),
+                                   "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8",
+                               }, timeout=5)
             if res.status_code == 200:
                 soup = BeautifulSoup(res.text, 'html.parser')
                 if needs_name:
@@ -7785,7 +7816,7 @@ def main():
         comp_info = info_dict.get(code, {})
         company_name = comp_info.get("name", "名称不明")
         company_name = resolve_placeholder_company_name(
-            code, company_name, searcher
+            code, company_name, searcher, getattr(edinet_code_map, "filer_names", None)
         )
         market = comp_info.get("market", "")
         sector = comp_info.get("sector", "")
@@ -7801,11 +7832,7 @@ def main():
                 # 有報を取得しない株価専用更新では直近の有報由来の値を維持する。
                 financial_data.pop("配当性向_pct", None)
                 financial_data.pop("配当性向_開示値_pct", None)
-                financial_data.update({
-                    "★企業名": company_name,
-                    "★市場区分": market,
-                    "★業種": sector,
-                })
+                financial_data.update(resolved_profile_fields(company_name, market, sector))
                 if probe is not None:
                     probe.observe(dict(financial_data, データ最終更新日=True), None)
                 if args.dry_run:
@@ -7841,10 +7868,8 @@ def main():
             bs_validation_document = ""
             meta = {}
             combined_data = {k: 0 for k in DISPLAY_ORDER}
+            combined_data.update(resolved_profile_fields(company_name, market, sector))
             combined_data.update({
-                "★企業名": company_name,
-                "★市場区分": market,
-                "★業種": sector,
                 "★資産合計": 0, "★負債合計": 0, "★純資産合計": 0,
                 "不動産_簿価_億": 0, "不動産_時価_億": 0, "不動産_含み益_億": 0, "有価証券_含み益_億": 0,
                 "不動産_検証状態": "not_found", "不動産_検証理由": [],
