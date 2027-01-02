@@ -207,7 +207,7 @@ SPLIT_FACTORS = (1.5, 2, 3, 4, 5, 10, 100)
 def yahoo_japan_token(html):
     # RSC embeds JSON with escaped quotes inside a JavaScript string.
     match = re.search(r'"jwtToken"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"',
-                      html.replace(r'\"', '"'))
+                      html.replace("\\", ""))
     return match.group(1) if match else None
 
 
@@ -245,6 +245,11 @@ def yahoo_japan_get(session, url, **kwargs):
         time.sleep(delay)
 
 
+def _yahoo_japan_price(cell):
+    value = cell["value"] if isinstance(cell, dict) else cell
+    return float(str(value).replace(",", ""))
+
+
 def yahoo_japan_snapshot(symbol, as_of):
     end = date.fromisoformat(as_of)
     start = end - timedelta(days=3653 + 14)
@@ -272,8 +277,7 @@ def yahoo_japan_snapshot(symbol, as_of):
                     day = row["date"]
                     if not start <= date.fromisoformat(day) <= end:
                         continue
-                    price, adjusted = (float(str(row["values"][i]).replace(",", ""))
-                                       for i in (3, 5))
+                    price, adjusted = (_yahoo_japan_price(row["values"][i]) for i in (3, 5))
                 except (KeyError, IndexError, TypeError, ValueError):
                     continue
                 if all(isfinite(p) and p > 0 for p in (price, adjusted)):

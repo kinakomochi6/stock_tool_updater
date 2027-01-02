@@ -10,6 +10,7 @@ import ten_year as t
 
 
 @pytest.mark.parametrize("html, expected", [
+    (r'{\\\"jwtToken\\\":\\\"eyJabc.cd.ef\\\"}', "eyJabc.cd.ef"),
     (r'{\"jwtToken\":\"a-b.c_d.ef\"}', "a-b.c_d.ef"),
     ('{"jwtToken" : "ab.cd.ef"}', "ab.cd.ef"),
     ('{"jwtToken":"invalid"}', None),
@@ -106,6 +107,19 @@ def test_history(session, pages):
     assert market["close"] == market["unadjusted"] == prices
     assert market["shares"] is None and "1869.N" in market["source"]
     assert t.closing_price(dict(start="2019-04-01", end="2020-03-31"), market) == ("2020-03-27", 990)
+
+
+@pytest.mark.parametrize("index, invalid", [(3, "-"), (5, "")])
+def test_history_prices(session, pages, index, invalid):
+    latest, earlier = pages[0]["response"]["history"]["histories"]
+    latest["values"][index]["value"] = invalid
+    earlier["values"][5]["value"] = "648"
+    session.get.side_effect = [history(), *map(page, pages), Mock(status_code=200, text="")]
+    market = b.yahoo_japan_snapshot("1234.N", "2026-03-31")
+    assert market["unadjusted"]["2025-03-31"] == 1296
+    assert market["close"]["2025-03-31"] == 648
+    assert "2026-03-31" not in market["unadjusted"]
+    assert "2026-03-31" not in market["close"]
 
 
 @pytest.mark.parametrize("cap, expected", [("1,235", 1_000_000), ("1,236", None)])
