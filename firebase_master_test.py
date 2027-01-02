@@ -1427,11 +1427,15 @@ def known_company_name(name):
     return bool(str(name or "").strip()) and "不明" not in name and "東証以外" not in name
 
 
+def known_market(market):
+    return (market or "").strip() not in ("", "不明", "その他市場")
+
+
 def resolved_profile_fields(name, market, sector):
     fields = {}
     if known_company_name(name):
         fields["★企業名"] = name
-    if (market or "").strip() not in ("", "不明", "その他市場"):
+    if known_market(market):
         fields["★市場区分"] = market
     if valid_sector(sector):
         fields["★業種"] = sector
@@ -2774,8 +2778,34 @@ def reconcile_receivable_presentation(summary, totals, raw_tags):
     combined_delta = current_assets - base_value - other_current_assets - combined_option
     separate_delta = current_assets - base_value - other_current_assets - separate_value
 
+    # The construction-industry "...AndOtherCNS" concept is ambiguous:
+    # some statements include contract assets, others show them independently.
+    # Do not drop an actual receivable just because a larger contract asset is
+    # also present. Require a single matching aggregate concept and a tight
+    # reported subtotal (<= 10 million yen, allowing million-yen rounding).
+    # Explicit "...AndContractAssets" concepts retain their existing meaning.
+    ambiguous_tag = "NotesReceivableAccountsReceivableFromCompletedConstructionContractsAndOtherCNS"
+    aggregate_tags = {tag for tag in raw_tags if TAG_MAPPING.get(tag) == combined_category}
+    independent_contract = False
+    if (current_assets > 0 and includes_contract_assets and contract_value > 0
+            and aggregate_tags == {ambiguous_tag}
+            and raw_tags[ambiguous_tag] == combined_value
+            and not any("Receivable" in tag and "ContractAsset" in tag
+                        for tag in raw_tags)):
+        tolerance = 10_000_000
+        independent_delta = combined_delta - contract_value
+        # Consider existing optional electronic-claim overlap in both models.
+        independent_best = min(abs(independent_delta),
+                               abs(independent_delta + electronic_value))
+        inclusive_best = min(abs(combined_delta), abs(combined_delta + electronic_value))
+        if (independent_best <= tolerance
+                and independent_best + tolerance < min(inclusive_best, abs(separate_delta))):
+            includes_contract_assets = False
+            combined_delta = independent_delta
+            independent_contract = True
+
     if current_assets:
-        use_combined = abs(combined_delta) <= abs(separate_delta)
+        use_combined = independent_contract or abs(combined_delta) <= abs(separate_delta)
     else:
         use_combined = combined_value >= separate_value * 1.2
 
@@ -2842,6 +2872,7 @@ def reconcile_receivable_presentation(summary, totals, raw_tags):
         "combined_delta": combined_delta,
         "separate_delta": separate_delta,
         "combined_includes_contract_assets": includes_contract_assets,
+        "independent_contract_subtotal_match": independent_contract,
         "combined_includes_other_claims": includes_other_claims,
         "restored_detail_categories": restored_details,
         "restored_delta_before": restored_delta_before,
@@ -6253,6 +6284,45 @@ CURRENT_FINANCIAL_DATA_FIELDS = {
 }
 
 
+def apply_unavailable_ticker_history(data, evidence, db, code, report):
+    """On Yahoo ticker failure, preserve missing history instead of writing zeros.
+
+    A same-filing, content-addressed annual EDINET history can supply metrics
+    not requiring market prices. Leave all remaining fields unchanged in the
+    Firestore merge (including price-history-derived metrics).
+    """
+    if not evidence.get("ticker_unavailable"):
+        return
+    from history_v5 import FIELDS
+    for field in FIELDS["history"]:
+        if not field.startswith("4年最低経常利益"):
+            data.pop(field, None)
+    if db is None or not report:
+        return
+    issuer = report.get("edinetCode")
+    if not re.fullmatch(r"E[0-9]{5}", str(issuer or "")) or not report.get("periodEnd"):
+        return
+    try:
+        from ten_backfill import load_saved_rows
+        from ten_year import four_year_nonmarket_metrics
+        ref = db.collection("private_history").document(issuer)
+        state = ref.get().to_dict() or {}
+        latest = (state.get("reports") or [{}])[0]
+        if (state.get("code") != code or latest.get("edinetCode") != issuer
+                or latest.get("docID") != report.get("docID")
+                or latest.get("periodEnd") != report["periodEnd"]):
+            return
+        rows = load_saved_rows(ref, state, limit=4)
+        values = four_year_nonmarket_metrics(rows, report["periodEnd"])
+        data.update(values)
+        if values:
+            print(f" -> [年次履歴補完] {code}: 同一有報・4期・保存済みEDINET履歴から {len(values)} 指標")
+    except Exception as exc:
+        if quota.exhausted(exc):
+            raise
+        print(f" -> [年次履歴保留] {code}: {type(exc).__name__}")
+
+
 def retain_current_financial_fields(data):
     return {key: value for key, value in data.items() if key in CURRENT_FINANCIAL_DATA_FIELDS}
 
@@ -6541,6 +6611,8 @@ def get_financial_data(code, include_history=True, *, evidence=None):
     data = empty_financial_data(price, fb.get("mcap_oku", 0))
     
     if not ticker:
+        if evidence is not None:
+            evidence["ticker_unavailable"] = True
         # フォールバック時: 独自に取得した指標をセット
         data["配当利回り_pct"] = fb.get("div_yield", 0)
         data["EPS"] = fb.get("eps", 0)
@@ -7441,9 +7513,51 @@ MINKABU_MARKETS = {
     "名証プレミア", "名証メイン", "名証ネクスト",
     "福証本則", "福証Q-Board", "札証本則", "札証アンビシャス",
 }
+def fetch_nagoya_profile(code):
+    """Read the exact public listing record used by NSE's detail page.
+
+    Only single-listed, recognized market tiers can supplement a missing
+    JPX profile. No price data is consumed (the endpoint lacks a price date).
+    """
+    if not re.fullmatch(r"[0-9]{3}[0-9A-Z]", str(code)):
+        return None
+    try:
+        response = requests.get(
+            "https://www.nse.or.jp/api/stock/view.json",
+            params={"stockCode": f"{code}0"}, timeout=5,
+        )
+        if response.status_code != 200:
+            return None
+        records = response.json().get("stock")
+        if not isinstance(records, list) or len(records) != 1:
+            return None
+        row = records[0]
+        if (str(row.get("stockCode")) != f"{code}0"
+                or str(row.get("simpleListing")) != "1"):
+            return None
+        market = {"1": "名証プレミア", "2": "名証メイン", "3": "名証ネクスト"}.get(
+            str(row.get("stockDivision")))
+        name = normalize_filer_name(row.get("stockName_j"))
+        if not market or not known_company_name(name):
+            return None
+        return name, market, row.get("industryName_j")
+    except (requests.RequestException, OSError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def resolve_company_profile(code, company_name, market, sector, db, *, fill_name=True):
+    # EDINET may have supplied a name already while the JPX-only master still
+    # lacks a market. Check the exchange's listing data independently.
+    if not known_market(market):
+        profile = fetch_nagoya_profile(code)
+        if profile:
+            official_name, official_market, official_sector = profile
+            if not known_company_name(company_name):
+                company_name = official_name
+            if normalize_filer_name(company_name) == official_name:
+                market = official_market
+                if not valid_sector(sector) and valid_sector(official_sector):
+                    sector = official_sector
     if not valid_sector(sector):
         sector = "その他"
         if db is not None:
@@ -7878,7 +7992,7 @@ def main():
             else:
                 try:
                     fin_data = (get_financial_data(code, evidence=meta)
-                                if probe is not None or report else get_financial_data(code))
+                                if probe is not None or report or not known_market(market) else get_financial_data(code))
                 except Exception as e:
                     print(f" -> [警告] 株価・還元データの取得に失敗しました。B/S処理は続行します: {e}")
                     fin_data = empty_financial_data()
@@ -8131,6 +8245,7 @@ def main():
                     zip_bytes = apply_current_payout(combined_data, meta.get("market", {}),
                                                      report, existing_doc, zip_bytes)
                 apply_ordinary_income(combined_data, meta, re_doc_id, existing_doc, zip_bytes)
+                apply_unavailable_ticker_history(combined_data, meta, readable_db, code, report)
                 sec_gate = gate_securities_gain(
                     combined_data.get("有価証券_含み益_億", 0),
                     total_assets_oku=(
@@ -8223,7 +8338,7 @@ def main():
             if plan and registry_error is None:
                 processed += 1
             if not args.bs_only:
-                print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data['4年平均自社株買い_億']}億円")
+                print(f" -> [{company_name}] 財務 ROE: {combined_data['ROE_pct']}% / 時価総額: {combined_data['時価総額_億']}億円 / 4年平均自社株買い: {combined_data.get('4年平均自社株買い_億', '未取得')}億円")
             if bs_quality.get("publish_bs_values", False):
                 print(
                     f" -> [ B/S] 資産合計: {combined_data.get('★資産合計', 0)}億円 "

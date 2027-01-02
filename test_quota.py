@@ -42,6 +42,7 @@ def test_nightly_quota(db, monkeypatch, tmp_path, with_note, failure_point):
     monkeypatch.setattr(nightly, "snapshot_id", lambda _: "s")
     monkeypatch.setattr(app, "build_searcher_from_snapshot", lambda *a: app.EdinetSearcher({}))
     monkeypatch.setattr(app, "get_financial_data", lambda *a, **kw: app.empty_financial_data())
+    monkeypatch.setattr(app, "fetch_nagoya_profile", lambda code: None)
     if with_note:
         # Enter the normal queue's note/cache path, then ensure all subsequent
         # company failures count toward the same quota streak.
