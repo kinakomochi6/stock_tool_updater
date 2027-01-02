@@ -100,7 +100,7 @@ def test_resume_and_write_boundary():
     batch = db.batch.return_value
     batch.commit.assert_called_once()
     assert set(batch.update.call_args.args[1]) == set(b.FIELDS["ten_year"])
-    snap.to_dict.return_value = batch.create.call_args.args[1]
+    snap.to_dict.return_value = {"applied": b.signature("1234", docs), "market_empty": False}
     assert b.process(*args, apply=True) == "処理済み"
     batch.commit.assert_called_once()
 

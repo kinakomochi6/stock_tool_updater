@@ -523,6 +523,42 @@ def operations(rows):
     return out
 
 
+def four_year_nonmarket_metrics(rows, expected_end):
+    """Recover legacy four-year aggregates from same-scope annual facts.
+
+    Never synthesize a missing market price or a missing cash-flow fact. Each
+    metric requires all four normal, consecutive fiscal years of evidence.
+    """
+    if len(rows) != 4 or rows[0]["end"] != expected_end:
+        return {}
+    basis_scope = (rows[0]["basis"], rows[0]["scope"])
+    if any(not r["normal"] or (r["basis"], r["scope"]) != basis_scope
+           or (date.fromisoformat(r["end"]) - date.fromisoformat(r["start"])).days not in (364, 365)
+           for r in rows):
+        return {}
+    if any(date.fromisoformat(new["start"]) - date.fromisoformat(old["end"]) != timedelta(days=1)
+           for new, old in zip(rows, rows[1:])):
+        return {}
+    result = {}
+    income = list(observed(rows, "income"))
+    operating = list(observed(rows, "operating"))
+    buy = list(observed(rows, "buy"))
+    paired = payouts(rows)
+    if len(income) == 4:
+        result["4年赤字率_pct"] = round(sum(x < 0 for _, x in income) * 25.0, 1)
+    if len(operating) == 4:
+        result["4年最低営業利益_億"] = round(float(min(x for _, x in operating) / 10**8), 1)
+    if len(buy) == 4:
+        result["4年平均自社株買い_億"] = round(float(sum(abs(x) for _, x in buy) / 4 / 10**8), 1)
+    if len(paired) == 4:
+        total = sum(amount for _, _, amount in paired)
+        result["4年平均総還元額_億"] = round(float(total / 4 / 10**8), 1)
+        if total > 0:
+            result["4年自社株買い比率_pct"] = round(float(
+                100 * sum(amount for _, amount, _ in paired) / total), 1)
+    return result
+
+
 def empty_market_snapshot(as_of):
     return dict(as_of=as_of, status="empty", source="yfinance history(10y)",
                 close={}, unadjusted={}, splits=None, shares=None)

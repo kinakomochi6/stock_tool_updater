@@ -4,7 +4,7 @@ from datetime import datetime
 import os
 from zoneinfo import ZoneInfo
 
-from ten_backfill import annual_docs, market_snapshot, publish, select
+from ten_backfill import annual_docs, backfill_market, publish, select
 from ten_year import EXTRACTOR, collect, digest, periods, statements
 
 
@@ -96,8 +96,14 @@ def main():
         raise RuntimeError("incomplete snapshot")
     events = annual_docs(r for day in sorted(days) for r in days[day])
     today = datetime.now(ZoneInfo("Asia/Tokyo")).date().isoformat()
-    maintain(app.initialize_firebase(), events, app.download_edinet_zip,
-             lambda c: market_snapshot(app.yf.Ticker(c+".T"), today))
+    def prices(code):
+        market = backfill_market(code, today, app.yf.Ticker)
+        if not market.get("close"):
+            # Keep the prior market and annual series when the new source is
+            # unavailable; the existing pending path records the retry.
+            raise ValueError("market history unavailable")
+        return market
+    maintain(app.initialize_firebase(), events, app.download_edinet_zip, prices)
 
 
 if __name__ == "__main__":

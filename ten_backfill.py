@@ -178,6 +178,26 @@ def publish(db, ref, previous, code, reports, rows, market):
     batch.commit()
 
 
+def load_saved_rows(ref, state, limit=None):
+    """Read immutable annual observations, validating the manifest and versions."""
+    rows = []
+    for entry in state.get("periods", [])[:limit]:
+        key = entry["key"]
+        version = entry["version"]
+        row = ref.collection("periods").document(key).collection("versions").document(version).get().to_dict()
+        if not row or digest(row) != version or row.get("extractor") != EXTRACTOR:
+            raise ValueError("invalid saved annual version")
+        row = dict(row)
+        row.pop("extractor")
+        if (row["end"] != entry["end"]
+                or "_".join(row[k] for k in ("start", "end", "scope", "basis")) != key):
+            raise ValueError("invalid saved annual period")
+        rows.append(row)
+    if not rows or len({r["end"] for r in rows}) != len(rows):
+        raise ValueError("missing or duplicate annual periods")
+    return rows
+
+
 def process(db, code, issuer, reports, download, prices, apply=False):
     ref = db.collection("private_history").document(issuer)
     previous = ref.get()
@@ -186,16 +206,30 @@ def process(db, code, issuer, reports, download, prices, apply=False):
         raise ValueError("issuer changed")
     if saved.get("reports") and saved["reports"][0]["periodEnd"] > reports[0]["periodEnd"]:
         raise ValueError("stale backfill")
+    market = None
     if apply and saved.get("applied") == signature(code, reports):
         if saved.get("market_empty") is False:
             return "処理済み"
-        mid = saved.get("market")
-        if mid:
-            snapshot = ref.collection("markets").document(mid).get()
-            if (snapshot.to_dict() or {}).get("close"):
+        # Pre-market_empty records also need inspection; a valid filing
+        # signature proves nothing about the separate price snapshot.
+        if saved.get("market_empty") is not True and saved.get("market"):
+            mid = saved["market"]
+            prior_market = ref.collection("markets").document(mid).get().to_dict()
+            if not prior_market or digest(prior_market) != mid:
+                raise ValueError("invalid saved market snapshot")
+            if prior_market.get("close"):
                 return "処理済み"
-    rows = annual_series(reports, download)
-    market = prices(code)
+        market = prices(code)
+        if not market.get("close"):
+            raise ValueError("market history still unavailable")
+        # Existing EDINET facts are immutable; don't download them again merely
+        # because the price source recovered. A legacy state with no versions
+        # may instead be rebuilt from the reports.
+        rows = load_saved_rows(ref, saved) if saved.get("periods") else annual_series(reports, download)
+    else:
+        rows = annual_series(reports, download)
+    if market is None:
+        market = prices(code)
     if not any(r["facts"] for r in rows):
         raise ValueError("no observations")
     if apply:
