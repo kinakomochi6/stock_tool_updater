@@ -105,27 +105,41 @@ def test_resume_and_write_boundary():
     batch.commit.assert_called_once()
 
 
-@pytest.mark.parametrize("state,market,skip", [
-    ({"market_empty": False}, None, True),
-    ({"market_empty": True, "market": "mid"}, {"close": {}}, False),
-    ({"market_empty": True, "market": "mid"}, {"close": {"2025-01-01": 1}}, True),
-    ({"market": "mid"}, {"close": {"2025-01-01": 1}}, True),
-    ({"market": "mid"}, {"close": {}}, False),
-    ({"market": "mid"}, None, False),
-    ({}, None, False),
+@pytest.mark.parametrize("state,market,outcome", [
+    # market_empty=False: the saved snapshot had prices -> skip outright.
+    ({"market_empty": False}, None, "skip"),
+    # market_empty=True: the flag is authoritative -> refetch and re-save,
+    # whatever the stored snapshot holds.
+    ({"market_empty": True, "market": "mid"}, {"close": {}}, "save"),
+    ({"market_empty": True, "market": "mid"}, {"close": {"2025-01-01": 1}}, "save"),
+    # Legacy states (no flag): the stored snapshot decides, but only when
+    # its content digest matches the recorded market id.
+    ({"market": "digest"}, {"close": {"2025-01-01": 1}}, "skip"),
+    ({"market": "digest"}, {"close": {}}, "save"),
+    ({"market": "digest"}, None, "error"),
+    ({"market": "mid"}, {"close": {"2025-01-01": 1}}, "error"),
+    # No market recorded at all -> refetch and re-save.
+    ({}, None, "save"),
 ])
-def test_resume_market(state, market, skip):
+def test_resume_market(state, market, outcome):
     import ten_backfill as b
     db = MagicMock()
     ref = db.collection.return_value.document.return_value
     docs = reports(1)
-    ref.get.return_value.to_dict.return_value = dict(state, applied=b.signature("1234", docs))
+    state = dict(state, applied=b.signature("1234", docs))
+    if state.get("market") == "digest":
+        state["market"] = b.digest(market)
+    ref.get.return_value.to_dict.return_value = state
     markets = ref.collection.return_value
     markets.document.return_value.get.return_value.to_dict.return_value = market
     prices = MagicMock(return_value=dict(close={"2025-01-01": 1}, shares=1, splits=[]))
     download = MagicMock(return_value=package("2025", [("jppfs", "OperatingIncome", "JPY", [0])]))
+    if outcome == "error":
+        with pytest.raises(ValueError, match="invalid saved market snapshot"):
+            b.process(db, "1234", "E", docs, download, prices, apply=True)
+        return
     result = b.process(db, "1234", "E", docs, download, prices, apply=True)
-    if skip:
+    if outcome == "skip":
         assert result == "処理済み"
         download.assert_not_called()
         prices.assert_not_called()
@@ -134,8 +148,6 @@ def test_resume_market(state, market, skip):
         assert result == "保存"
         prices.assert_called_once_with("1234")
         db.batch.return_value.commit.assert_called_once()
-    if "market" in state:
-        markets.document.assert_any_call("mid")
 
 
 def test_correction_quarantined():
