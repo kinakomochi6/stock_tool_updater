@@ -231,12 +231,18 @@ def inferred_splits(close, unadjusted):
 
 
 def yahoo_japan_get(session, url, **kwargs):
-    try:
-        response = session.get(url, timeout=15, **kwargs)
-    except requests.Timeout:
-        response = session.get(url, timeout=15, **kwargs)
-    response.raise_for_status()
-    return response
+    for delay in (1, 2, None):
+        try:
+            response = session.get(url, timeout=15, **kwargs)
+        except (requests.Timeout, requests.ConnectionError):
+            if delay is None:
+                raise
+        else:
+            status = response.status_code
+            if delay is None or not (status == 429 or 500 <= status < 600):
+                response.raise_for_status()
+                return response
+        time.sleep(delay)
 
 
 def yahoo_japan_snapshot(symbol, as_of):

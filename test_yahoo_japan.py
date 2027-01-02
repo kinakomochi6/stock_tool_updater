@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 import requests
@@ -27,12 +27,55 @@ def session(monkeypatch):
     return manager.__enter__.return_value
 
 
+def response(status):
+    result = requests.Response()
+    result.status_code = status
+    return result
+
+
+@pytest.mark.parametrize("failure", [response(500), response(503), response(429), requests.ConnectionError()])
+def test_get_retries_transient_failure(session, failure):
+    success = response(200)
+    session.get.side_effect = [failure, success]
+    assert b.yahoo_japan_get(session, "url") is success
+    assert session.get.call_count == 2
+    b.time.sleep.assert_called_once_with(1)
+
+
+def test_get_fails_immediately_on_404(session):
+    session.get.return_value = response(404)
+    with pytest.raises(requests.HTTPError) as error:
+        b.yahoo_japan_get(session, "url")
+    assert error.value.response.status_code == 404
+    session.get.assert_called_once_with("url", timeout=15)
+    b.time.sleep.assert_not_called()
+
+
+def test_get_exhausts_http_retries(session):
+    failures = [response(500) for _ in range(3)]
+    session.get.side_effect = failures
+    with pytest.raises(requests.HTTPError) as error:
+        b.yahoo_japan_get(session, "url")
+    assert error.value.response is failures[-1]
+    assert session.get.call_count == 3
+    assert b.time.sleep.call_args_list == [call(1), call(2)]
+
+
+def test_get_shared_retry_limit(session):
+    failure = requests.ConnectionError()
+    session.get.side_effect = [requests.Timeout(), response(502), failure]
+    with pytest.raises(requests.ConnectionError) as error:
+        b.yahoo_japan_get(session, "url")
+    assert error.value is failure
+    assert b.time.sleep.call_args_list == [call(1), call(2)]
+
+
 def page(data):
-    return Mock(json=Mock(return_value=data))
+    return Mock(status_code=200, json=Mock(return_value=data))
 
 
 def history():
-    return Mock(text='{"jwtToken":"a.b.c"}')
+    return Mock(status_code=200, text='{"jwtToken":"a.b.c"}')
 
 
 @pytest.fixture
@@ -41,7 +84,7 @@ def pages():
 
 
 def test_history(session, pages):
-    session.get.side_effect = [Mock(text=""), history(), requests.Timeout(), *map(page, pages),
+    session.get.side_effect = [Mock(status_code=200, text=""), history(), requests.Timeout(), *map(page, pages),
                                requests.HTTPError()]
     ticker = Mock(side_effect=ValueError)
     market = b.backfill_market("1869", "2026-03-31", ticker)
@@ -57,7 +100,7 @@ def test_history(session, pages):
     assert params == dict(code="1869.N", fromDate=params["fromDate"], toDate="20260331",
                           timeFrameId="d", page=1)
     assert last.kwargs["params"] == dict(params, page=2)
-    b.time.sleep.assert_called_once_with(0.3)
+    assert b.time.sleep.call_args_list == [call(1), call(0.3)]
     prices = {"2026-03-31": 1734, "2025-03-31": 1296, "2022-03-30": 1214,
               "2020-03-27": 990, "2019-03-28": 1075}
     assert market["close"] == market["unadjusted"] == prices
@@ -72,7 +115,7 @@ def test_snapshot_current_shares(session, pages, cap, expected):
         <dl><dt>時価総額</dt><dd>用語 {cap} 百万円</dd>
             <dt>発行済株式数</dt><dd>1,000,000 株</dd></dl>
     """
-    session.get.side_effect = [history(), *map(page, pages), Mock(text=html)]
+    session.get.side_effect = [history(), *map(page, pages), Mock(status_code=200, text=html)]
     market = b.yahoo_japan_snapshot("1234.N", "2026-03-31")
     assert market["status"] == "ok"
     assert market["close"]["2026-03-31"] == 1734
@@ -81,14 +124,14 @@ def test_snapshot_current_shares(session, pages, cap, expected):
 
 def test_failed_candidates(session, pages):
     session.get.side_effect = [
-        requests.Timeout(), requests.Timeout(), history(), page({}),
+        requests.Timeout(), requests.Timeout(), requests.Timeout(), history(), page({}),
         history(), page(pages[0]), requests.HTTPError(),
         history(), page({"response": {"history": {"histories": []}}}),
     ]
     assert b.backfill_market("1234", "2026-03-31", Mock(side_effect=OSError)) == (
         t.empty_market_snapshot("2026-03-31"))
     assert [c.args[0].split("/")[-2] for c in session.get.call_args_list
-            if c.args[0].endswith("/history")] == ["1234.T", "1234.T", "1234.N", "1234.S", "1234.F"]
+            if c.args[0].endswith("/history")] == ["1234.T", "1234.T", "1234.T", "1234.N", "1234.S", "1234.F"]
 
 
 def test_split_and_per(session):
@@ -97,7 +140,7 @@ def test_split_and_per(session):
             dict(date="2025-01-01", values=["", "", "", "1,200", "", "600"]),
             dict(date="2024-03-29", values=["", "", "", "1,000", "", "500"])]
     session.get.side_effect = [history(), page({"response": {
-        "history": {"histories": rows}, "pager": {"hasNext": False}}}), Mock(text="")]
+        "history": {"histories": rows}, "pager": {"hasNext": False}}}), Mock(status_code=200, text="")]
     market = b.yahoo_japan_snapshot("1234.N", "2026-03-31")
     assert market["splits"] == ["2025-01-02"]
     assert market["split_ratios"] == {"2025-01-02": 2}
