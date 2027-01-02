@@ -84,9 +84,12 @@ def load_plan(path):
     return plan
 
 
-def save_quota(plan, shard, total, errors, remaining, stopped):
+def save_quota(plan, shard, total, errors, remaining, stopped, *, startup_failure=False):
     data = dict(run=plan["run"], shard=shard, total=total, errors=errors,
                 remaining=remaining, stopped=stopped)
+    if startup_failure:
+        # 起動時の429は銘柄の連続失敗ではなく、全シャード未試行。
+        data["startup_failure"] = True
     Path(f"quota-{shard}.json").write_text(json.dumps(data))
 
 
@@ -119,12 +122,16 @@ def reconcile(plan, ledger, receipts, writes, reports=()):
         tail = report["remaining"]
         attempted = codes[:len(codes)-len(tail)]
         failed = report["errors"]
+        startup_failure = report.get("startup_failure", False)
         if (report["run"] != plan["run"]
                 or attempted + tail != codes or not set(failed) <= set(attempted)
+                or type(startup_failure) is not bool
+                or (startup_failure and (not report["stopped"] or attempted or failed))
                 or (tail and not report["stopped"] and (attempted or not any(
                     r["stopped"] and r["total"] == total for r in reports)))
-                or (report["stopped"] and (len(failed) < quota.LIMIT
-                    or failed[-quota.LIMIT:] != attempted[-quota.LIMIT:]))):
+                or (report["stopped"] and not startup_failure
+                    and (len(failed) < quota.LIMIT
+                         or failed[-quota.LIMIT:] != attempted[-quota.LIMIT:]))):
             raise ValueError("invalid quota report")
         errors.update(failed)
         remaining.update(tail)
@@ -175,7 +182,9 @@ def reconcile(plan, ledger, receipts, writes, reports=()):
                 processed=len(work & receipts & set(counts)),
                 stop_reason=quota.REASON if stopped else None, stopped_shards=sorted(stopped),
                 unprocessed=len(carry), carry_over=sorted(carry), unattempted=len(remaining),
-                partial_writes=sorted(carry & counts.keys()),
+                # quotaレポートの有無にかかわらず、書込ログだけあり
+                # 完了receiptのない銘柄は部分書込として可視化する。
+                partial_writes=sorted((work & counts.keys()) - receipts),
                 skipped=len(plan["expected"])-len(work),
                 quarantined=len(quarantined), retry=len(retries),
                 registry_matched=len(plan["expected"]) - len(failed),
