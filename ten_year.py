@@ -612,7 +612,7 @@ def market_metrics(rows, market):
             per.append((end, sum(prices[year])/len(prices[year])/eps))
     record(out, "10年平均PER_赤字除", per, lambda v: sum(x for _, x in v)/len(v))
     cap = (sum(map(sum, prices.values()))*market["shares"]/len(market["close"])
-           if prices else 0)
+           if prices and market["shares"] else 0)
     for name, amounts in (
         ("10年自社株買い利回り_pct", [(end, abs(q)) for end, q in observed(rows, "buy")]),
         ("10年平均還元利回り_pct", [(end, total) for end, _, total in payouts(rows)]),

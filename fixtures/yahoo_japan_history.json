@@ -1,0 +1,36 @@
+[
+  {"response": {
+    "history": {"histories": [
+      {"date": "2026-03-31", "values": [
+        {"value": "-"}, {"value": "-"}, {"value": "-"}, {"value": "1,734"},
+        {"value": "-"}, {"value": "1,734"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]},
+      {"date": "2025-03-31", "values": [
+        {"value": "1,303"}, {"value": "1,309"}, {"value": "1,293"}, {"value": "1,296"},
+        {"value": "4,000"}, {"value": "1,296"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]}
+    ]},
+    "pager": {"hasNext": true}
+  }},
+  {"response": {
+    "history": {"histories": [
+      {"date": "2022-03-30", "values": [
+        {"value": "-"}, {"value": "-"}, {"value": "-"}, {"value": "1,214"},
+        {"value": "-"}, {"value": "1,214"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]},
+      {"date": "2020-03-31", "values": [
+        {"value": "-"}, {"value": "-"}, {"value": "-"}, {"value": "-"},
+        {"value": "0"}, {"value": "-"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]},
+      {"date": "2020-03-27", "values": [
+        {"value": "-"}, {"value": "-"}, {"value": "-"}, {"value": "990"},
+        {"value": "-"}, {"value": "990"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]},
+      {"date": "2019-03-28", "values": [
+        {"value": "-"}, {"value": "-"}, {"value": "-"}, {"value": "1,075"},
+        {"value": "-"}, {"value": "1,075"}, {"value": "", "isMask": true}, {"value": "", "isMask": true}
+      ]}
+    ]},
+    "pager": {"hasNext": false}
+  }}
+]
