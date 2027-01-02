@@ -95,6 +95,7 @@ def test_saved_series(empty):
     batch.commit.assert_called_once()
     saved = batch.set.call_args.args[1]
     assert batch.create.call_args.args[1]["market"] == t.digest(saved)
+    assert batch.create.call_args.args[1]["market_empty"] is empty
     assert saved.get("status") == ("empty" if empty else None)
     out = batch.update.call_args.args[1]
     assert out["10年最低営業利益_億"] == 1

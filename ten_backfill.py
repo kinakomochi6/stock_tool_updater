@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from edinet_delta import checked, dates
 from history_v5 import FIELDS
 from ten_year import (EXTRACTOR, annual_series, digest, display_json, earnings, market_metrics,
-                      market_snapshot, operations, stage_periods)
+                      empty_market_snapshot, market_snapshot, operations, stage_periods)
 
 
 def annual_docs(items):
@@ -163,6 +163,7 @@ def publish(db, ref, previous, code, reports, rows, market):
     if mid != saved.get("market"):
         batch.set(ref.collection("markets").document(mid), market)
     state = dict(code=code, reports=reports, market=mid, applied=signature(code, reports),
+                 market_empty=market.get("status") == "empty",
                  revision=saved.get("revision", 0)+1, periods=entries)
     if previous.exists:
         batch.update(ref, state, option=db.write_option(last_update_time=previous.update_time))
@@ -193,6 +194,21 @@ def process(db, code, issuer, reports, download, prices, apply=False):
     return "試算"
 
 
+def backfill_market(code, as_of, ticker_factory):
+    for suffix in (".T", ".N", ".S", ".F"):
+        symbol = code + suffix
+        try:
+            market = market_snapshot(ticker_factory(symbol), as_of,
+                                     allow_empty=True, require_jpy=True)
+        except Exception as exc:
+            print(f"{symbol} 株価取得失敗: {type(exc).__name__} {exc}")
+            continue
+        if market["close"]:
+            market["source"] += f" ({symbol})"
+            return market
+    return empty_market_snapshot(as_of)
+
+
 def main():
     import firebase_master_test as app
     apply = os.getenv("APPLY") == "true"
@@ -214,7 +230,7 @@ def main():
         try:
             issuer, reports = select(docs, code, resolve_mapping(db, code, mapping, filers))
             status = process(db, code, issuer, reports, app.download_edinet_zip,
-                             lambda c: market_snapshot(app.yf.Ticker(c+".T"), today.isoformat(), allow_empty=True), apply)
+                             lambda c: backfill_market(c, today.isoformat(), app.yf.Ticker), apply)
             streak = 0
             saved += status == "保存"
             existing += status == "処理済み"
