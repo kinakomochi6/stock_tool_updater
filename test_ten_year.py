@@ -100,9 +100,42 @@ def test_resume_and_write_boundary():
     batch = db.batch.return_value
     batch.commit.assert_called_once()
     assert set(batch.update.call_args.args[1]) == set(b.FIELDS["ten_year"])
-    snap.to_dict.return_value = {"applied": b.signature("1234", docs)}
+    snap.to_dict.return_value = batch.create.call_args.args[1]
     assert b.process(*args, apply=True) == "処理済み"
     batch.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("state,market,skip", [
+    ({"market_empty": False}, None, True),
+    ({"market_empty": True, "market": "mid"}, {"close": {}}, False),
+    ({"market_empty": True, "market": "mid"}, {"close": {"2025-01-01": 1}}, True),
+    ({"market": "mid"}, {"close": {"2025-01-01": 1}}, True),
+    ({"market": "mid"}, {"close": {}}, False),
+    ({"market": "mid"}, None, False),
+    ({}, None, False),
+])
+def test_resume_market(state, market, skip):
+    import ten_backfill as b
+    db = MagicMock()
+    ref = db.collection.return_value.document.return_value
+    docs = reports(1)
+    ref.get.return_value.to_dict.return_value = dict(state, applied=b.signature("1234", docs))
+    markets = ref.collection.return_value
+    markets.document.return_value.get.return_value.to_dict.return_value = market
+    prices = MagicMock(return_value=dict(close={"2025-01-01": 1}, shares=1, splits=[]))
+    download = MagicMock(return_value=package("2025", [("jppfs", "OperatingIncome", "JPY", [0])]))
+    result = b.process(db, "1234", "E", docs, download, prices, apply=True)
+    if skip:
+        assert result == "処理済み"
+        download.assert_not_called()
+        prices.assert_not_called()
+        db.batch.assert_not_called()
+    else:
+        assert result == "保存"
+        prices.assert_called_once_with("1234")
+        db.batch.return_value.commit.assert_called_once()
+    if "market" in state:
+        markets.document.assert_any_call("mid")
 
 
 def test_correction_quarantined():

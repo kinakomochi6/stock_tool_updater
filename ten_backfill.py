@@ -187,7 +187,13 @@ def process(db, code, issuer, reports, download, prices, apply=False):
     if saved.get("reports") and saved["reports"][0]["periodEnd"] > reports[0]["periodEnd"]:
         raise ValueError("stale backfill")
     if apply and saved.get("applied") == signature(code, reports):
-        return "処理済み"
+        if saved.get("market_empty") is False:
+            return "処理済み"
+        mid = saved.get("market")
+        if mid:
+            snapshot = ref.collection("markets").document(mid).get()
+            if (snapshot.to_dict() or {}).get("close"):
+                return "処理済み"
     rows = annual_series(reports, download)
     market = prices(code)
     if not any(r["facts"] for r in rows):
